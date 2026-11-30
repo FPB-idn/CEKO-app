@@ -5,6 +5,28 @@ import java.util.Locale
 import kotlin.math.abs
 
 @Serializable
+enum class ToInspectionStatus(
+    val label: String,
+    val isCompleted: Boolean
+) {
+    BELUM_DIPERIKSA("Belum Diperiksa", false),
+    SUDAH_PERIKSA("Sudah Periksa", true),
+    TIDAK_KETEMU("Tidak Ketemu", true),
+    ALASAN_LAIN("Alasan Lain", true);
+
+    companion object {
+        fun fromRaw(raw: String): ToInspectionStatus {
+            val clean = raw.trim()
+            if (clean.isBlank()) return BELUM_DIPERIKSA
+            return entries.firstOrNull {
+                it.name.equals(clean, ignoreCase = true) ||
+                    it.label.equals(clean, ignoreCase = true)
+            } ?: ALASAN_LAIN
+        }
+    }
+}
+
+@Serializable
 data class Customer(
     val id: String,
     val no: String = "",
@@ -29,8 +51,18 @@ data class Customer(
     val housePhotoUrl: String = "",
     val notes: String = "",
     val extraFields: Map<String, String> = emptyMap(),
-    val isGeocoded: Boolean = false
+    val isGeocoded: Boolean = false,
+    val inspectionStatus: String = "",
+    val inspectionReason: String = "",
+    val inspectedBy: String = "",
+    val inspectedAtMs: Long = 0L
 ) {
+    val resolvedInspectionStatus: ToInspectionStatus
+        get() = ToInspectionStatus.fromRaw(inspectionStatus)
+
+    val isToCompleted: Boolean
+        get() = resolvedInspectionStatus.isCompleted
+
     val effectiveDlpdCategory: String
         get() = kategoriDlpd.ifBlank { category }.ifBlank { "Normal" }
 

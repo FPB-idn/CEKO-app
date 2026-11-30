@@ -19,7 +19,11 @@ object ToNotificationHelper {
 
     private const val CHANNEL_ID = "ceko_to_updates"
     private const val CHANNEL_NAME = "Pembaruan Data TO P2TL"
-    private const val CHANNEL_DESC = "Notifikasi saat Admin menambahkan data TO baru ke Database Online"
+    private const val CHANNEL_DESC = "Notifikasi data TO baru dan laporan pemeriksaan TO dari lapangan"
+
+    private const val CHAT_CHANNEL_ID = "ceko_chat_messages"
+    private const val CHAT_CHANNEL_NAME = "Chat Tim P2TL"
+    private const val CHAT_CHANNEL_DESC = "Notifikasi pesan baru, balasan, dan mention @nama di Chat Tim"
 
     fun hasNotificationPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -35,16 +39,27 @@ object ToNotificationHelper {
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val existing = manager.getNotificationChannel(CHANNEL_ID)
-            if (existing == null) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    CHANNEL_NAME,
-                    NotificationManager.IMPORTANCE_HIGH
-                ).apply {
-                    description = CHANNEL_DESC
-                }
-                manager.createNotificationChannel(channel)
+            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL_ID,
+                        CHANNEL_NAME,
+                        NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = CHANNEL_DESC
+                    }
+                )
+            }
+            if (manager.getNotificationChannel(CHAT_CHANNEL_ID) == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        CHAT_CHANNEL_ID,
+                        CHAT_CHANNEL_NAME,
+                        NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = CHAT_CHANNEL_DESC
+                    }
+                )
             }
         }
     }
@@ -70,16 +85,7 @@ object ToNotificationHelper {
         }
         val body = "Admin menambahkan di $sourceLabel: $previewNames$extraSuffix"
 
-        val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            1001,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
+        val pendingIntent = buildMainPendingIntent(context, 1001)
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_bolt)
             .setContentTitle(title)
@@ -94,5 +100,85 @@ object ToNotificationHelper {
             NotificationManagerCompat.from(context)
                 .notify((System.currentTimeMillis() % Int.MAX_VALUE).toInt(), notification)
         }
+    }
+
+    fun showToCompletedNotification(
+        context: Context,
+        customerName: String,
+        idPel: String,
+        statusLabel: String,
+        reason: String,
+        actorName: String
+    ) {
+        ensureChannel(context)
+        if (!hasNotificationPermission(context)) return
+
+        val idSuffix = if (idPel.isNotBlank()) " ($idPel)" else ""
+        val title = "TO Dikerjakan: $statusLabel"
+        val body = buildString {
+            append("$actorName menandai $customerName$idSuffix sebagai $statusLabel.")
+            if (reason.isNotBlank()) append(" Alasan: $reason")
+        }
+
+        val pendingIntent = buildMainPendingIntent(context, 1002)
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notif_bolt)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context)
+                .notify((System.currentTimeMillis() % Int.MAX_VALUE).toInt(), notification)
+        }
+    }
+
+    fun showNewChatNotification(
+        context: Context,
+        senderName: String,
+        messageText: String,
+        isMentionOrReply: Boolean
+    ) {
+        ensureChannel(context)
+        if (!hasNotificationPermission(context)) return
+
+        val title = if (isMentionOrReply) {
+            "$senderName membalas / menyebut Anda"
+        } else {
+            "Pesan baru dari $senderName"
+        }
+        val body = messageText.take(180)
+        val pendingIntent = buildMainPendingIntent(context, 1003)
+
+        val notification = NotificationCompat.Builder(context, CHAT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notif_bolt)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context)
+                .notify(2001 + (senderName.hashCode() and 0xFF), notification)
+        }
+    }
+
+    private fun buildMainPendingIntent(context: Context, requestCode: Int): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 }

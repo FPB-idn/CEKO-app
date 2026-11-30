@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -23,11 +24,13 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.outlined.AdminPanelSettings
@@ -84,11 +87,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.credentials.ClearCredentialStateRequest
-import androidx.credentials.CredentialManager
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -97,11 +97,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.example.data.firebase.FirestoreDatabaseRepository
-import com.example.data.firebase.WorkspaceBootstrapResult
 import com.example.model.Customer
 import com.example.ui.components.CustomerDetailBottomSheet
 import com.example.ui.components.CustomerFormDialog
+import com.example.ui.components.MarkToStatusDialog
+import com.example.ui.components.SyncStatusDetailDialog
+import com.example.ui.components.TopBarSyncStatusIndicator
 import com.example.ui.components.UserAvatar
 import com.example.ui.navigation.AppRoute
 import com.example.ui.screens.AdminMenuScreen
@@ -112,14 +113,7 @@ import com.example.ui.screens.PengaturanSheetScreen
 import com.example.ui.screens.PetaPelangganScreen
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.util.LocationAndIntentHelper
-import com.example.util.NetworkMonitor
 import com.example.util.ToNotificationHelper
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private data class NavItem(
     val route: AppRoute,
@@ -130,72 +124,33 @@ private data class NavItem(
 )
 
 @Composable
-fun PelangganMapApp() {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-    val networkMonitor = remember(context) { NetworkMonitor(context) }
-    val rootIsOnline by networkMonitor.isOnline.collectAsStateWithLifecycle()
+fun PelangganMapApp(
+    viewModel: CustomerViewModel = viewModel()
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val loggedInUser = uiState.currentUser
 
-    DisposableEffect(networkMonitor) {
-        onDispose { networkMonitor.unregister() }
-    }
-
-    var currentUid by remember { mutableStateOf(Firebase.auth.currentUser?.uid) }
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUid = auth.currentUser?.uid
-        }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose {
-            Firebase.auth.removeAuthStateListener(listener)
-        }
-    }
-
-    fun performSignOut() {
-        scope.launch {
-            withContext(NonCancellable) {
-                runCatching {
-                    credentialManager.clearCredentialState(ClearCredentialStateRequest())
-                }
-                Firebase.auth.signOut()
-            }
-            currentUid = null
-        }
-    }
-
-    val activeUid = currentUid
-    if (activeUid.isNullOrBlank()) {
+    if (loggedInUser == null) {
         LoginScreen(
-            isOnline = rootIsOnline,
-            onRetryConnectivity = { networkMonitor.checkConnectivityNow() },
-            onAuthSuccess = {
-                currentUid = Firebase.auth.currentUser?.uid
-            }
+            isOnline = uiState.isNetworkOnline,
+            isAuthInitialized = uiState.isAuthInitialized,
+            isLoading = uiState.isAuthLoading,
+            hasAnyAdmin = uiState.hasAnyAdmin,
+            authError = uiState.authError,
+            sqlConfig = uiState.sqlConfig,
+            onRetryConnectivity = { viewModel.recheckNetworkConnection() },
+            onLogin = viewModel::loginWithUsernameAndPassword,
+            onBootstrapFirstAdmin = viewModel::bootstrapFirstAdmin,
+            onSaveSqlServerConfig = viewModel::updateSqlConfigFromLogin
         )
         return
     }
 
-    key(activeUid) {
-        val application = context.applicationContext as android.app.Application
-        val firestoreRepo = remember(application) { FirestoreDatabaseRepository(application) }
-        val viewModel: CustomerViewModel = viewModel(
-            key = "ceko_vm_$activeUid",
-            factory = object : ViewModelProvider.Factory {
-                @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return CustomerViewModel(
-                        application = application,
-                        firestoreRepo = firestoreRepo,
-                        authenticatedUid = activeUid
-                    ) as T
-                }
-            }
-        )
-
+    key(loggedInUser.id) {
         AuthenticatedPelangganShell(
             viewModel = viewModel,
-            onLogout = ::performSignOut
+            uiState = uiState,
+            onLogout = viewModel::logout
         )
     }
 }
@@ -204,10 +159,10 @@ fun PelangganMapApp() {
 @Composable
 private fun AuthenticatedPelangganShell(
     viewModel: CustomerViewModel,
+    uiState: CustomerUiState,
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(uiState.snackbarMessage) {
@@ -225,75 +180,19 @@ private fun AuthenticatedPelangganShell(
         return
     }
 
-    if (!uiState.isAuthInitialized || uiState.isAuthLoading) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                CircularProgressIndicator()
-                Text(
-                    text = "Menghubungkan ke Database Online & SQL…",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        return
-    }
-
-    val pending = uiState.pendingWorkspaceApproval
-    if (pending != null) {
-        PendingWorkspaceApprovalScreen(
-            pending = pending,
-            authError = uiState.authError,
-            onRefreshInviteCheck = viewModel::refreshWorkspaceBootstrap,
-            onCreatePersonalWorkspace = viewModel::createPersonalWorkspace,
-            onSignOut = onLogout
-        )
-        return
-    }
-
-    val currentUser = uiState.currentUser
-    if (currentUser == null) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(24.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = uiState.authError ?: "Sesi Database Online belum siap.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    textAlign = TextAlign.Center
-                )
-                Button(onClick = viewModel::refreshWorkspaceBootstrap) {
-                    Text("Coba Lagi")
-                }
-                OutlinedButton(onClick = onLogout) {
-                    Text("Ganti Akun Google")
-                }
-            }
-        }
-        return
-    }
+    val currentUser = uiState.currentUser ?: return
 
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
 
     var detailCustomer by remember { mutableStateOf<Customer?>(null) }
+    var markStatusTargetCustomer by remember { mutableStateOf<Customer?>(null) }
     var showFormDialog by remember { mutableStateOf(false) }
     var editingCustomer by remember { mutableStateOf<Customer?>(null) }
     var showViewerAccountDialog by remember { mutableStateOf(false) }
     var showNotificationsDialog by remember { mutableStateOf(false) }
+    var showSyncStatusDialog by remember { mutableStateOf(false) }
     var hasRequestedNotificationPerm by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -380,10 +279,60 @@ private fun AuthenticatedPelangganShell(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 600.dp
+        val currentBarTitle = when {
+            currentDestination?.hasRoute(AppRoute.Customers::class) == true -> "Data TO P2TL"
+            currentDestination?.hasRoute(AppRoute.Chat::class) == true -> "Chat Tim P2TL"
+            currentDestination?.hasRoute(AppRoute.Database::class) == true -> "Database SQL"
+            currentDestination?.hasRoute(AppRoute.Admin::class) == true -> "Dasbor Admin"
+            else -> "Peta Pelanggan"
+        }
 
         Scaffold(
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            topBar = {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 2.dp,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("top_navigation_bar")
+                ) {
+                    Column(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = currentBarTitle,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "CEKO • ULP CICURUG",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            TopBarSyncStatusIndicator(
+                                uiState = uiState,
+                                onClick = { showSyncStatusDialog = true }
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                    }
+                }
+            },
             bottomBar = {
                 if (!useNavRail) {
                     Column(modifier = Modifier.fillMaxWidth()) {
@@ -397,11 +346,11 @@ private fun AuthenticatedPelangganShell(
                                     selected = selected,
                                     onClick = { navigateTopLevel(item.route) },
                                     icon = {
-                                        if (item.route == AppRoute.Chat && uiState.onlineUsersCount > 0) {
+                                        if (item.route == AppRoute.Chat && uiState.unreadChatCount > 0) {
                                             BadgedBox(
                                                 badge = {
                                                     Badge {
-                                                        Text(uiState.onlineUsersCount.toString())
+                                                        Text(uiState.unreadChatCount.coerceAtMost(99).toString())
                                                     }
                                                 }
                                             ) {
@@ -447,11 +396,11 @@ private fun AuthenticatedPelangganShell(
                                 selected = selected,
                                 onClick = { navigateTopLevel(item.route) },
                                 icon = {
-                                    if (item.route == AppRoute.Chat && uiState.onlineUsersCount > 0) {
+                                    if (item.route == AppRoute.Chat && uiState.unreadChatCount > 0) {
                                         BadgedBox(
                                             badge = {
                                                 Badge {
-                                                    Text(uiState.onlineUsersCount.toString())
+                                                    Text(uiState.unreadChatCount.coerceAtMost(99).toString())
                                                 }
                                             }
                                         ) {
@@ -492,8 +441,10 @@ private fun AuthenticatedPelangganShell(
                             uiState = uiState,
                             onSearchQueryChange = viewModel::updateSearchQuery,
                             onSelectCategory = viewModel::selectCategory,
+                            onSelectStatusFilter = viewModel::selectStatusFilter,
                             onSelectCustomer = viewModel::selectCustomer,
                             onOpenCustomerDetail = { customer -> detailCustomer = customer },
+                            onMarkCustomerStatus = { customer -> markStatusTargetCustomer = customer },
                             onRefreshSync = viewModel::refreshSync,
                             onRefreshLocation = viewModel::refreshUserLocation,
                             onClearMapFocus = viewModel::clearMapFocus,
@@ -514,12 +465,14 @@ private fun AuthenticatedPelangganShell(
                             uiState = uiState,
                             onSearchQueryChange = viewModel::updateSearchQuery,
                             onSelectCategory = viewModel::selectCategory,
+                            onSelectStatusFilter = viewModel::selectStatusFilter,
                             onSelectSortOption = viewModel::selectSortOption,
                             onSelectCustomer = { customer -> detailCustomer = customer },
                             onViewCustomerOnMap = { customer ->
                                 viewModel.focusCustomerOnMap(customer)
                                 navigateTopLevel(AppRoute.Map)
                             },
+                            onMarkCustomerStatus = { customer -> markStatusTargetCustomer = customer },
                             onRefreshSync = viewModel::refreshSync,
                             onRefreshLocation = viewModel::refreshUserLocation,
                             onAddCustomerClick = {
@@ -545,8 +498,10 @@ private fun AuthenticatedPelangganShell(
                             uiState = uiState,
                             onSendMessage = viewModel::sendChatMessage,
                             onToggleChatDisabled = viewModel::setChatDisabled,
+                            onClearAllChat = viewModel::clearAllChatMessages,
                             onRefreshChat = viewModel::refreshChatNow,
-                            onOpenCustomerDetail = { customer -> detailCustomer = customer }
+                            onOpenCustomerDetail = { customer -> detailCustomer = customer },
+                            onChatVisibilityChange = viewModel::setChatScreenActive
                         )
                     }
 
@@ -575,14 +530,15 @@ private fun AuthenticatedPelangganShell(
                             AdminMenuScreen(
                                 uiState = uiState,
                                 onUpdateOwnProfilePhoto = viewModel::updateOwnProfilePhoto,
-                                onInviteMember = viewModel::inviteMemberByEmail,
-                                onRevokeInvite = viewModel::revokeInvite,
+                                onCreateUser = viewModel::createUserByAdmin,
                                 onUpdateUser = viewModel::updateUserByAdmin,
                                 onToggleUserActive = viewModel::toggleUserActive,
                                 onDeleteUser = viewModel::deleteUser,
                                 onSyncAllToSql = { viewModel.syncAllToOnlineSql() },
                                 onPullFromSql = viewModel::pullCustomersFromOnlineSql,
                                 onExportSqlDump = viewModel::exportSqlDumpToUri,
+                                onExportGoogleSheetToSql = viewModel::exportGoogleSheetLinkToSqlUri,
+                                onExportCsvFileToSql = viewModel::exportCsvUriToSqlUri,
                                 onExportAccountDb = viewModel::exportAccountDatabaseToUri,
                                 onUpdateSqlConfig = { url, token, syncNow, onDone ->
                                     viewModel.updateSqlConfigAndSync(url, token, syncNow, onDone)
@@ -684,8 +640,11 @@ private fun AuthenticatedPelangganShell(
         )
     }
 
-    // Shared Customer Detail Modal Bottom Sheet
-    detailCustomer?.let { customer ->
+    // Shared Customer Detail Modal Bottom Sheet (stays synced with latest status)
+    val activeDetailCustomer = detailCustomer?.let { target ->
+        uiState.allCustomers.find { it.id == target.id } ?: target
+    }
+    activeDetailCustomer?.let { customer ->
         val userLoc = uiState.userLocation
         val dist = if (userLoc != null && customer.hasValidCoordinates) {
             LocationAndIntentHelper.distanceKm(
@@ -716,6 +675,9 @@ private fun AuthenticatedPelangganShell(
             onWhatsApp = {
                 LocationAndIntentHelper.openWhatsApp(context, customer.phone, customer.name)
             },
+            onMarkStatus = {
+                markStatusTargetCustomer = customer
+            },
             onEdit = {
                 if (uiState.isAdmin) {
                     detailCustomer = null
@@ -733,10 +695,43 @@ private fun AuthenticatedPelangganShell(
         )
     }
 
+    markStatusTargetCustomer?.let { target ->
+        MarkToStatusDialog(
+            customer = target,
+            isSaving = uiState.isSavingMutation,
+            onDismiss = {
+                if (!uiState.isSavingMutation) {
+                    markStatusTargetCustomer = null
+                }
+            },
+            onSubmit = { status, reason ->
+                viewModel.markCustomerInspectionStatus(
+                    customer = target,
+                    status = status,
+                    reason = reason
+                ) { updated ->
+                    markStatusTargetCustomer = null
+                    if (detailCustomer?.id == updated.id) {
+                        detailCustomer = updated
+                    }
+                }
+            }
+        )
+    }
+
+    if (showSyncStatusDialog) {
+        SyncStatusDetailDialog(
+            uiState = uiState,
+            onSyncSqlNow = { viewModel.syncAllToOnlineSql() },
+            onRefreshCloudNow = { viewModel.refreshSync() },
+            onDismiss = { showSyncStatusDialog = false }
+        )
+    }
+
     if (showNotificationsDialog) {
         AlertDialog(
             onDismissRequest = { showNotificationsDialog = false },
-            title = { Text("Notifikasi Data TO Baru") },
+            title = { Text("Notifikasi TO & Laporan") },
             text = {
                 if (uiState.toNotifications.isEmpty()) {
                     Column(
@@ -753,7 +748,7 @@ private fun AuthenticatedPelangganShell(
                             modifier = Modifier.size(36.dp)
                         )
                         Text(
-                            text = "Belum ada penambahan TO baru di Database Online.",
+                            text = "Belum ada notifikasi TO baru atau laporan pengerjaan.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -763,33 +758,98 @@ private fun AuthenticatedPelangganShell(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 300.dp),
+                            .heightIn(max = 320.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(uiState.toNotifications, key = { it.id }) { event ->
+                            val linkedCustomer = remember(event.customerId, uiState.allCustomers) {
+                                if (event.customerId.isNotBlank()) {
+                                    uiState.allCustomers.find { it.id == event.customerId }
+                                } else null
+                            }
                             Surface(
                                 shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                color = if (event.eventType == "TO_INSPECTED") {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                },
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (linkedCustomer != null) {
+                                            Modifier.clickable {
+                                                showNotificationsDialog = false
+                                                detailCustomer = linkedCustomer
+                                            }
+                                        } else Modifier
+                                    )
                             ) {
                                 Column(modifier = Modifier.padding(10.dp)) {
-                                    Text(
-                                        text = event.title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = event.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (event.statusLabel.isNotBlank()) {
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = MaterialTheme.colorScheme.primaryContainer
+                                            ) {
+                                                Text(
+                                                    text = event.statusLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(3.dp))
                                     Text(
                                         text = event.message,
                                         style = MaterialTheme.typography.bodySmall
                                     )
+                                    if (event.actorName.isNotBlank() || event.reason.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        val detailMeta = listOfNotNull(
+                                            event.actorName.takeIf { it.isNotBlank() }?.let { "Petugas: $it" },
+                                            event.reason.takeIf { it.isNotBlank() }?.let { "Alasan: $it" }
+                                        ).joinToString(" • ")
+                                        Text(
+                                            text = detailMeta,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = LocationAndIntentHelper.formatTimestamp(event.timestampMs),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = LocationAndIntentHelper.formatTimestamp(event.timestampMs),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        if (linkedCustomer != null) {
+                                            Text(
+                                                text = "Lihat TO →",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -897,85 +957,6 @@ private fun OfflineNetworkBlockerScreen(
                         .minimumInteractiveComponentSize()
                 ) {
                     Text("Keluar Akun")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PendingWorkspaceApprovalScreen(
-    pending: WorkspaceBootstrapResult.PendingAccess,
-    authError: String?,
-    onRefreshInviteCheck: () -> Unit,
-    onCreatePersonalWorkspace: () -> Unit,
-    onSignOut: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(20.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Card(
-            shape = MaterialTheme.shapes.extraLarge,
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.widthIn(max = 480.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.HourglassTop,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(44.dp)
-                )
-                Text(
-                    text = "Menunggu Otorisasi Admin",
-                    style = MaterialTheme.typography.titleLarge,
-                    textAlign = TextAlign.Center
-                )
-                Text(
-                    text = "Akun Google Anda (${pending.email}) belum terdaftar di tim ULP CICURUG. Minta Admin mengundang email Anda melalui menu Admin → User & Admin, lalu tekan 'Cek Undangan'.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-                if (!authError.isNullOrBlank()) {
-                    Text(
-                        text = authError,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
-                        textAlign = TextAlign.Center
-                    )
-                }
-                Button(
-                    onClick = onRefreshInviteCheck,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("pending_check_invite_button")
-                ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Cek Undangan Admin")
-                }
-                OutlinedButton(
-                    onClick = onCreatePersonalWorkspace,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("pending_create_personal_ws_button")
-                ) {
-                    Text("Buat Workspace Database Mandiri")
-                }
-                TextButton(onClick = onSignOut) {
-                    Text("Ganti Akun Google")
                 }
             }
         }

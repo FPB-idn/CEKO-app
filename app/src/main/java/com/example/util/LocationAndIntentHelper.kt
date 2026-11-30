@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.example.BuildConfig
 import com.example.model.Customer
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
@@ -19,13 +20,92 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.coroutines.resume
+import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 
 object LocationAndIntentHelper {
+
+    fun hasGoogleMapsApiKey(): Boolean {
+        val key = BuildConfig.GOOGLE_MAPS_API_KEY.trim().trim('"')
+        return key.isNotBlank() && key != "MY_GOOGLE_MAPS_API_KEY"
+    }
+
+    fun buildGoogleMapsPhotoPreviewUrl(customer: Customer): String? {
+        if (!customer.hasValidCoordinates) return null
+        val lat = customer.latitude ?: return null
+        val lng = customer.longitude ?: return null
+        if (hasGoogleMapsApiKey()) {
+            val key = BuildConfig.GOOGLE_MAPS_API_KEY.trim().trim('"')
+            return String.format(
+                Locale.US,
+                "https://maps.googleapis.com/maps/api/streetview?size=800x480&location=%.6f,%.6f&fov=80&pitch=5&source=outdoor&key=%s",
+                lat,
+                lng,
+                key
+            )
+        }
+        // Zero-key online aerial imagery tile at zoom 18 centered on the TO coordinates
+        val zoom = 18
+        val n = 1 shl zoom
+        val x = floor((lng + 180.0) / 360.0 * n).toInt().coerceIn(0, n - 1)
+        val latRad = Math.toRadians(lat.coerceIn(-85.0511, 85.0511))
+        val y = floor((1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n)
+            .toInt()
+            .coerceIn(0, n - 1)
+        return "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$zoom/$y/$x"
+    }
+
+    /**
+     * Returns pair of (resolved photo URL/path, isAutoGoogleMapsPreview).
+     */
+    fun resolveEffectiveLocationPhoto(customer: Customer): Pair<String, Boolean> {
+        val explicit = customer.housePhotoUrl.trim()
+        if (explicit.isNotBlank()) return explicit to false
+        val mapsPreview = buildGoogleMapsPhotoPreviewUrl(customer).orEmpty()
+        return mapsPreview to mapsPreview.isNotBlank()
+    }
+
+    fun openGoogleMapsStreetView(context: Context, customer: Customer) {
+        if (!customer.hasValidCoordinates) {
+            openGoogleMapsNavigation(context, customer)
+            return
+        }
+        val lat = customer.latitude!!
+        val lng = customer.longitude!!
+        val streetViewUri = Uri.parse(
+            String.format(Locale.US, "google.streetview:cbll=%.6f,%.6f", lat, lng)
+        )
+        val mapsAppIntent = Intent(Intent.ACTION_VIEW, streetViewUri).apply {
+            setPackage("com.google.android.apps.maps")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val webPanoUri = Uri.parse(
+            String.format(
+                Locale.US,
+                "https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=%.6f,%.6f",
+                lat,
+                lng
+            )
+        )
+        try {
+            context.startActivity(mapsAppIntent)
+        } catch (_: Exception) {
+            runCatching {
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW, webPanoUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }.onFailure {
+                Toast.makeText(context, "Tidak dapat membuka Google Maps Street View.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     fun hasLocationPermission(context: Context): Boolean {
         val fine = ContextCompat.checkSelfPermission(

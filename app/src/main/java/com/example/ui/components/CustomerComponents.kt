@@ -6,6 +6,12 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -38,21 +44,27 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Chat
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCode
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Streetview
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Tag
+import androidx.compose.material.icons.rounded.TaskAlt
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -67,6 +79,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -85,7 +98,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -102,6 +118,9 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.gsheet.GoogleSheetUrlParser
 import com.example.model.Customer
+import com.example.model.ToInspectionStatus
+import com.example.ui.CustomerUiState
+import com.example.ui.SyncUiState
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.StatusActiveColor
 import com.example.ui.theme.StatusProspectColor
@@ -278,15 +297,77 @@ fun CategoryBadge(category: String) {
 }
 
 @Composable
+fun InspectionStatusBadge(
+    status: ToInspectionStatus,
+    modifier: Modifier = Modifier
+) {
+    val (bg, fg, icon) = when (status) {
+        ToInspectionStatus.SUDAH_PERIKSA -> Triple(
+            Color(0xFF16A34A).copy(alpha = 0.14f),
+            Color(0xFF15803D),
+            Icons.Rounded.CheckCircle
+        )
+        ToInspectionStatus.TIDAK_KETEMU -> Triple(
+            Color(0xFFD97706).copy(alpha = 0.15f),
+            Color(0xFFB45309),
+            Icons.Rounded.LocationOff
+        )
+        ToInspectionStatus.ALASAN_LAIN -> Triple(
+            MaterialTheme.colorScheme.tertiaryContainer,
+            MaterialTheme.colorScheme.onTertiaryContainer,
+            Icons.Rounded.EditNote
+        )
+        ToInspectionStatus.BELUM_DIPERIKSA -> Triple(
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            Icons.Rounded.RadioButtonUnchecked
+        )
+    }
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = bg,
+        modifier = modifier
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(13.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = status.label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = fg,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 fun HousePhotoPreviewBox(
     housePhotoUrl: String,
     customerName: String,
     modifier: Modifier = Modifier,
+    customer: Customer? = null,
     showZoomHint: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
-    val model = remember(housePhotoUrl) {
-        ImageStorageHelper.resolveDisplayImageModel(housePhotoUrl)
+    val (resolvedUrl, isAutoMaps) = remember(housePhotoUrl, customer?.latitude, customer?.longitude) {
+        if (customer != null && housePhotoUrl.isBlank()) {
+            LocationAndIntentHelper.resolveEffectiveLocationPhoto(customer)
+        } else {
+            housePhotoUrl to false
+        }
+    }
+    val model = remember(resolvedUrl) {
+        ImageStorageHelper.resolveDisplayImageModel(resolvedUrl)
     }
     Surface(
         shape = MaterialTheme.shapes.medium,
@@ -300,10 +381,37 @@ fun HousePhotoPreviewBox(
             if (model != null) {
                 AsyncImage(
                     model = model,
-                    contentDescription = "Foto rumah lokasi $customerName",
+                    contentDescription = "Foto lokasi $customerName",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
+                if (isAutoMaps) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color.Black.copy(alpha = 0.62f),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Streetview,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Google Maps",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
                 if (showZoomHint) {
                     Surface(
                         shape = RoundedCornerShape(50),
@@ -324,7 +432,7 @@ fun HousePhotoPreviewBox(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Perbesar Foto",
+                                text = "Perbesar",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White
                             )
@@ -425,6 +533,7 @@ fun CustomerCard(
     onNavigate: () -> Unit,
     onCall: () -> Unit,
     onWhatsApp: () -> Unit,
+    onMarkStatus: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -502,11 +611,12 @@ fun CustomerCard(
                         }
                     }
                 }
-                if (customer.housePhotoUrl.isNotBlank()) {
+                if (customer.housePhotoUrl.isNotBlank() || customer.hasValidCoordinates) {
                     Spacer(modifier = Modifier.width(10.dp))
                     HousePhotoPreviewBox(
                         housePhotoUrl = customer.housePhotoUrl,
                         customerName = customer.name,
+                        customer = customer,
                         modifier = Modifier.size(56.dp)
                     )
                 }
@@ -519,6 +629,12 @@ fun CustomerCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
+                if (customer.isToCompleted) {
+                    InspectionStatusBadge(status = customer.resolvedInspectionStatus)
+                    if (customer.inspectionReason.isNotBlank()) {
+                        InfoPillChip(text = customer.inspectionReason)
+                    }
+                }
                 if (customer.garduTiangSummary.isNotBlank()) {
                     InfoPillChip(text = customer.garduTiangSummary)
                 }
@@ -575,10 +691,42 @@ fun CustomerCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (onMarkStatus != null) {
+                        FilledTonalButton(
+                            onClick = onMarkStatus,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = if (customer.isToCompleted) {
+                                    Color(0xFF16A34A).copy(alpha = 0.14f)
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                contentColor = if (customer.isToCompleted) {
+                                    Color(0xFF15803D)
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                }
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("card_mark_to_button_${customer.id}")
+                        ) {
+                            Icon(
+                                imageVector = if (customer.isToCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.TaskAlt,
+                                contentDescription = "Tandai status TO",
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (customer.isToCompleted) "Status" else "Tandai TO",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
                     if (customer.hasValidCoordinates) {
                         FilledTonalButton(
                             onClick = onViewOnMap,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .testTag("card_map_button_${customer.id}")
@@ -586,16 +734,16 @@ fun CustomerCard(
                             Icon(
                                 imageVector = Icons.Rounded.Map,
                                 contentDescription = "Lihat di Peta",
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(17.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text("Peta", style = MaterialTheme.typography.labelMedium)
                         }
                     }
 
                     OutlinedButton(
                         onClick = onNavigate,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("card_nav_button_${customer.id}")
@@ -603,9 +751,9 @@ fun CustomerCard(
                         Icon(
                             imageVector = Icons.Rounded.Directions,
                             contentDescription = "Navigasi Google Maps",
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text("Rute", style = MaterialTheme.typography.labelMedium)
                     }
                 }
@@ -694,6 +842,7 @@ fun CustomerDetailBottomSheet(
     onNavigate: () -> Unit,
     onCall: () -> Unit,
     onWhatsApp: () -> Unit,
+    onMarkStatus: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -702,6 +851,9 @@ fun CustomerDetailBottomSheet(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showZoomPhoto by remember { mutableStateOf(false) }
     val dlpdCategory = customer.effectiveDlpdCategory
+    val (effectivePhotoUrl, _) = remember(customer.housePhotoUrl, customer.latitude, customer.longitude) {
+        LocationAndIntentHelper.resolveEffectiveLocationPhoto(customer)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -796,12 +948,13 @@ fun CustomerDetailBottomSheet(
                 }
             }
 
-            // Location Photo Banner (Foto lokasi)
+            // Location Photo Banner (Custom or Online Google Maps Photo + Street View)
             Spacer(modifier = Modifier.height(16.dp))
-            if (customer.housePhotoUrl.isNotBlank()) {
+            if (effectivePhotoUrl.isNotBlank()) {
                 HousePhotoPreviewBox(
                     housePhotoUrl = customer.housePhotoUrl,
                     customerName = customer.name,
+                    customer = customer,
                     showZoomHint = true,
                     onClick = { showZoomPhoto = true },
                     modifier = Modifier
@@ -828,21 +981,93 @@ fun CustomerDetailBottomSheet(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Foto lokasi belum ditambahkan oleh Admin",
+                                text = "Koordinat atau foto lokasi Google Maps belum tersedia.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         if (isAdmin) {
                             TextButton(onClick = onEdit) {
-                                Text("Isi Foto")
+                                Text("Isi Data")
                             }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            if (customer.hasValidCoordinates || customer.mapsUrl.isNotBlank() || customer.address.isNotBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { LocationAndIntentHelper.openGoogleMapsStreetView(context, customer) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("detail_streetview_button")
+                ) {
+                    Icon(Icons.Rounded.Streetview, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Buka Street View & Foto Google Maps")
+                }
+            }
+
+            // Status Pengerjaan TO Card (Available to All Users)
+            Spacer(modifier = Modifier.height(12.dp))
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = if (customer.isToCompleted) {
+                    Color(0xFF16A34A).copy(alpha = 0.09f)
+                } else {
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f)
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (customer.isToCompleted) Color(0xFF16A34A).copy(alpha = 0.45f)
+                    else MaterialTheme.colorScheme.outlineVariant
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        InspectionStatusBadge(status = customer.resolvedInspectionStatus)
+                        if (customer.inspectionReason.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Alasan: ${customer.inspectionReason}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (customer.inspectedBy.isNotBlank()) {
+                            Text(
+                                text = "Petugas: ${customer.inspectedBy}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = onMarkStatus,
+                        enabled = !isSaving,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("detail_mark_to_button")
+                    ) {
+                        Icon(Icons.Rounded.TaskAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(if (customer.isToCompleted) "Ubah" else "Tandai TO")
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Primary Action Grid
             Row(
@@ -1101,9 +1326,9 @@ fun CustomerDetailBottomSheet(
         }
     }
 
-    if (showZoomPhoto && customer.housePhotoUrl.isNotBlank()) {
+    if (showZoomPhoto && effectivePhotoUrl.isNotBlank()) {
         FullScreenPhotoDialog(
-            imagePathOrUrl = customer.housePhotoUrl,
+            imagePathOrUrl = effectivePhotoUrl,
             title = "Foto Lokasi • ${customer.name}",
             onDismiss = { showZoomPhoto = false }
         )
@@ -1113,7 +1338,7 @@ fun CustomerDetailBottomSheet(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("Hapus Pelanggan?") },
-            text = { Text("Data ${customer.name} akan dihapus dari database spreadsheet.") },
+            text = { Text("Data ${customer.name} akan dihapus dari database SQL.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -1132,6 +1357,187 @@ fun CustomerDetailBottomSheet(
             }
         )
     }
+}
+
+@Composable
+fun MarkToStatusDialog(
+    customer: Customer,
+    isSaving: Boolean,
+    onDismiss: () -> Unit,
+    onSubmit: (status: ToInspectionStatus, reason: String) -> Unit
+) {
+    var selectedStatus by remember(customer.id) {
+        mutableStateOf(
+            if (customer.isToCompleted) customer.resolvedInspectionStatus
+            else ToInspectionStatus.SUDAH_PERIKSA
+        )
+    }
+    var reasonDraft by remember(customer.id) {
+        mutableStateOf(customer.inspectionReason)
+    }
+    var reasonError by remember { mutableStateOf(false) }
+
+    val options = remember {
+        listOf(
+            ToInspectionStatus.SUDAH_PERIKSA,
+            ToInspectionStatus.TIDAK_KETEMU,
+            ToInspectionStatus.ALASAN_LAIN
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isSaving) onDismiss() },
+        title = { Text("Tandai Status TO") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text(
+                            text = customer.name,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (customer.idPelanggan.isNotBlank()) {
+                            Text(
+                                text = "IDPEL: ${customer.idPelanggan}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+
+                options.forEach { option ->
+                    val selected = selectedStatus == option
+                    val accentColor = when (option) {
+                        ToInspectionStatus.SUDAH_PERIKSA -> Color(0xFF16A34A)
+                        ToInspectionStatus.TIDAK_KETEMU -> Color(0xFFD97706)
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) accentColor.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) accentColor else MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isSaving) {
+                                selectedStatus = option
+                                reasonError = false
+                            }
+                            .testTag("mark_to_option_${option.name}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = when (option) {
+                                    ToInspectionStatus.SUDAH_PERIKSA -> Icons.Rounded.CheckCircle
+                                    ToInspectionStatus.TIDAK_KETEMU -> Icons.Rounded.LocationOff
+                                    else -> Icons.Rounded.EditNote
+                                },
+                                contentDescription = null,
+                                tint = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = option.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selected) accentColor else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = reasonDraft,
+                    onValueChange = {
+                        reasonDraft = it
+                        reasonError = false
+                    },
+                    enabled = !isSaving,
+                    label = {
+                        Text(
+                            if (selectedStatus == ToInspectionStatus.ALASAN_LAIN) "Alasan / Keterangan *"
+                            else "Catatan / Alasan (Opsional)"
+                        )
+                    },
+                    placeholder = {
+                        Text(
+                            when (selectedStatus) {
+                                ToInspectionStatus.SUDAH_PERIKSA -> "Contoh: Meter normal, segel utuh"
+                                ToInspectionStatus.TIDAK_KETEMU -> "Contoh: Rumah kosong / alamat pindah"
+                                else -> "Tulis alasan atau kondisi di lapangan…"
+                            }
+                        )
+                    },
+                    isError = reasonError,
+                    supportingText = if (reasonError) {
+                        { Text("Isi alasan terlebih dahulu.") }
+                    } else null,
+                    minLines = 2,
+                    maxLines = 3,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("mark_to_reason_input")
+                )
+
+                if (customer.isToCompleted) {
+                    TextButton(
+                        onClick = { onSubmit(ToInspectionStatus.BELUM_DIPERIKSA, "") },
+                        enabled = !isSaving,
+                        modifier = Modifier.align(Alignment.Start)
+                    ) {
+                        Text("Kembalikan ke Belum Diperiksa")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (selectedStatus == ToInspectionStatus.ALASAN_LAIN && reasonDraft.trim().isBlank()) {
+                        reasonError = true
+                    } else {
+                        onSubmit(selectedStatus, reasonDraft)
+                    }
+                },
+                enabled = !isSaving,
+                modifier = Modifier.testTag("mark_to_submit_button")
+            ) {
+                if (isSaving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
+                Text("Simpan & Kirim Notif")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isSaving) {
+                Text("Batal")
+            }
+        }
+    )
 }
 
 @Composable
@@ -1779,3 +2185,532 @@ fun EmptyDatabaseStateCard(
         }
     }
 }
+
+@Composable
+fun rememberShimmerBrush(): Brush {
+    val transition = rememberInfiniteTransition(label = "customer_skeleton_shimmer")
+    val translateAnim by transition.animateFloat(
+        initialValue = -350f,
+        targetValue = 1100f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1150, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "shimmer_offset"
+    )
+    val baseColor = MaterialTheme.colorScheme.surfaceVariant
+    val shimmerColors = listOf(
+        baseColor.copy(alpha = 0.48f),
+        baseColor.copy(alpha = 0.92f),
+        baseColor.copy(alpha = 0.48f)
+    )
+    return Brush.linearGradient(
+        colors = shimmerColors,
+        start = Offset(x = translateAnim, y = 0f),
+        end = Offset(x = translateAnim + 320f, y = 260f)
+    )
+}
+
+@Composable
+fun LargeDatasetProgressBanner(
+    title: String,
+    subtitle: String,
+    progressFraction: Float?,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("customer_list_progress_banner")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.2.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (progressFraction != null) {
+                    val pct = (progressFraction.coerceIn(0f, 1f) * 100).toInt()
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = "$pct%",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+
+            if (progressFraction != null) {
+                LinearProgressIndicator(
+                    progress = { progressFraction.coerceIn(0f, 1f) },
+                    strokeCap = StrokeCap.Round,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(50))
+                )
+            } else {
+                LinearProgressIndicator(
+                    strokeCap = StrokeCap.Round,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(50))
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun CustomerCardSkeleton(
+    brush: Brush,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(brush)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(16.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(brush)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(64.dp)
+                                .height(22.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(brush)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.55f)
+                            .height(12.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(brush)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.82f)
+                            .height(12.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(brush)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .width(86.dp)
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(brush)
+                )
+                Box(
+                    modifier = Modifier
+                        .width(110.dp)
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(brush)
+                )
+                Box(
+                    modifier = Modifier
+                        .width(74.dp)
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(brush)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(84.dp)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(brush)
+                )
+                Box(
+                    modifier = Modifier
+                        .width(84.dp)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(brush)
+                )
+            }
+        }
+    }
+}
+
+enum class SyncBadgeLevel {
+    SYNCED_SQL,
+    SYNCED_CLOUD,
+    SYNCING,
+    NEEDS_SYNC,
+    ERROR,
+    OFFLINE
+}
+
+fun resolveSyncBadgeLevel(uiState: CustomerUiState): SyncBadgeLevel {
+    val isSyncing = uiState.syncState is SyncUiState.Loading ||
+        uiState.isLoadingLargeDataset ||
+        uiState.isInitialCustomersLoading ||
+        uiState.isSavingMutation
+    if (isSyncing) return SyncBadgeLevel.SYNCING
+    if (!uiState.isNetworkOnline) return SyncBadgeLevel.OFFLINE
+    if (uiState.syncState is SyncUiState.Error) return SyncBadgeLevel.ERROR
+    if (uiState.sqlConfig.isConfigured) {
+        val hasError = uiState.sqlConfig.lastStatusMessage.startsWith("Error:", ignoreCase = true)
+        val hasSyncedBefore = uiState.sqlConfig.lastSyncEpochMs > 0L
+        val countMatches = uiState.sqlConfig.sqlCustomersCount == uiState.allCustomers.size
+        return if (!hasError && hasSyncedBefore && countMatches) {
+            SyncBadgeLevel.SYNCED_SQL
+        } else {
+            SyncBadgeLevel.NEEDS_SYNC
+        }
+    }
+    return SyncBadgeLevel.SYNCED_CLOUD
+}
+
+@Composable
+fun TopBarSyncStatusIndicator(
+    uiState: CustomerUiState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val level = remember(
+        uiState.syncState,
+        uiState.isLoadingLargeDataset,
+        uiState.isInitialCustomersLoading,
+        uiState.isSavingMutation,
+        uiState.isNetworkOnline,
+        uiState.sqlConfig,
+        uiState.allCustomers.size
+    ) {
+        resolveSyncBadgeLevel(uiState)
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "sync_dot_pulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 750, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "sync_dot_alpha"
+    )
+
+    val dotColor: Color
+    val containerColor: Color
+    val textColor: Color
+    val labelText: String
+    when (level) {
+        SyncBadgeLevel.SYNCED_SQL -> {
+            dotColor = Color(0xFF16A34A)
+            containerColor = Color(0xFF16A34A).copy(alpha = 0.12f)
+            textColor = Color(0xFF15803D)
+            labelText = "SQL Tersinkron"
+        }
+        SyncBadgeLevel.SYNCED_CLOUD -> {
+            dotColor = Color(0xFF16A34A)
+            containerColor = Color(0xFF16A34A).copy(alpha = 0.12f)
+            textColor = Color(0xFF15803D)
+            labelText = "Online"
+        }
+        SyncBadgeLevel.SYNCING -> {
+            dotColor = Color(0xFFF59E0B)
+            containerColor = Color(0xFFF59E0B).copy(alpha = 0.16f)
+            textColor = Color(0xFFB45309)
+            labelText = "Sinkronisasi…"
+        }
+        SyncBadgeLevel.NEEDS_SYNC -> {
+            dotColor = Color(0xFFF59E0B)
+            containerColor = Color(0xFFF59E0B).copy(alpha = 0.15f)
+            textColor = Color(0xFFB45309)
+            labelText = "Perlu Sinkron"
+        }
+        SyncBadgeLevel.ERROR -> {
+            dotColor = Color(0xFFDC2626)
+            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
+            textColor = MaterialTheme.colorScheme.onErrorContainer
+            labelText = "Sinkron Gagal"
+        }
+        SyncBadgeLevel.OFFLINE -> {
+            dotColor = Color(0xFFDC2626)
+            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
+            textColor = MaterialTheme.colorScheme.onErrorContainer
+            labelText = "Offline"
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = containerColor,
+        border = BorderStroke(1.dp, dotColor.copy(alpha = 0.35f)),
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .testTag("top_bar_sync_status_indicator")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .clip(CircleShape)
+                        .background(
+                            dotColor.copy(
+                                alpha = if (level == SyncBadgeLevel.SYNCING) pulseAlpha * 0.45f else 0.24f
+                            )
+                        )
+                )
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(
+                            dotColor.copy(
+                                alpha = if (level == SyncBadgeLevel.SYNCING) pulseAlpha else 1f
+                            )
+                        )
+                )
+            }
+            Text(
+                text = labelText,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = textColor,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+fun SyncStatusDetailDialog(
+    uiState: CustomerUiState,
+    onSyncSqlNow: () -> Unit,
+    onRefreshCloudNow: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val level = resolveSyncBadgeLevel(uiState)
+    val statusHeadline = when (level) {
+        SyncBadgeLevel.SYNCED_SQL -> "Cache Lokal Tersinkron dengan SQL"
+        SyncBadgeLevel.SYNCED_CLOUD -> "Online & Tersinkron (Cloud)"
+        SyncBadgeLevel.SYNCING -> "Sedang Menyinkronkan Data…"
+        SyncBadgeLevel.NEEDS_SYNC -> "Cache Lokal Belum Tersinkron ke SQL"
+        SyncBadgeLevel.ERROR -> "Sinkronisasi Terakhir Gagal"
+        SyncBadgeLevel.OFFLINE -> "Perangkat Sedang Offline"
+    }
+    val dotColor = when (level) {
+        SyncBadgeLevel.SYNCED_SQL, SyncBadgeLevel.SYNCED_CLOUD -> Color(0xFF16A34A)
+        SyncBadgeLevel.SYNCING, SyncBadgeLevel.NEEDS_SYNC -> Color(0xFFF59E0B)
+        SyncBadgeLevel.ERROR, SyncBadgeLevel.OFFLINE -> Color(0xFFDC2626)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Text(
+                    text = "Status Sinkronisasi",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = statusHeadline,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SyncMetaRow(
+                    label = "Jaringan",
+                    value = if (uiState.isNetworkOnline) "Online" else "Offline"
+                )
+                SyncMetaRow(
+                    label = "Cache Lokal",
+                    value = "${uiState.allCustomers.size} data TO"
+                )
+                if (uiState.sqlConfig.isConfigured) {
+                    SyncMetaRow(
+                        label = "Backend SQL",
+                        value = "${uiState.sqlConfig.sqlCustomersCount} TO • ${uiState.sqlConfig.sqlAdminsCount} Admin • ${uiState.sqlConfig.sqlUsersCount} User"
+                    )
+                    SyncMetaRow(
+                        label = "Terakhir Sinkron SQL",
+                        value = if (uiState.sqlConfig.lastSyncEpochMs > 0L) {
+                            LocationAndIntentHelper.formatTimestamp(uiState.sqlConfig.lastSyncEpochMs)
+                        } else {
+                            "Belum pernah disinkronkan"
+                        }
+                    )
+                    if (uiState.sqlConfig.lastStatusMessage.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = uiState.sqlConfig.lastStatusMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Endpoint server SQL Online belum diatur. Buka tab SQL DB (Admin) untuk menghubungkan database SQL Online.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            val isSyncing = level == SyncBadgeLevel.SYNCING
+            Button(
+                onClick = {
+                    if (uiState.isAdmin && uiState.sqlConfig.isConfigured) {
+                        onSyncSqlNow()
+                    } else {
+                        onRefreshCloudNow()
+                    }
+                    onDismiss()
+                },
+                enabled = uiState.isNetworkOnline && !isSyncing
+            ) {
+                Text(
+                    if (uiState.isAdmin && uiState.sqlConfig.isConfigured) "Sinkron SQL Sekarang"
+                    else "Segarkan Status"
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Tutup")
+            }
+        }
+    )
+}
+
+@Composable
+private fun SyncMetaRow(
+    label: String,
+    value: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+

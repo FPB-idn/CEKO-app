@@ -470,10 +470,8 @@ service cloud.firestore {
                          isWorkspaceAdminMember(workspaceId) &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']);
 
-        allow delete: if isSignedIn() && isValidId(workspaceId) && isValidId(messageId) && (
-          isWorkspaceAdminMember(workspaceId) ||
-          existing().senderId == request.auth.uid
-        );
+        allow delete: if isSignedIn() && isValidId(workspaceId) && isValidId(messageId) &&
+                         isWorkspaceAdminMember(workspaceId);
       }
     }
   }

@@ -11,23 +11,22 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.LocationOn
@@ -48,6 +47,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -55,7 +55,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,8 +73,11 @@ import com.example.model.CustomerSortOption
 import com.example.ui.CustomerUiState
 import com.example.ui.SyncUiState
 import com.example.ui.components.CustomerCard
+import com.example.ui.components.CustomerCardSkeleton
 import com.example.ui.components.EmptyDatabaseStateCard
+import com.example.ui.components.LargeDatasetProgressBanner
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.rememberShimmerBrush
 import com.example.util.LocationAndIntentHelper
 
 @Composable
@@ -79,9 +85,11 @@ fun DaftarPelangganScreen(
     uiState: CustomerUiState,
     onSearchQueryChange: (String) -> Unit,
     onSelectCategory: (String) -> Unit,
+    onSelectStatusFilter: (String) -> Unit,
     onSelectSortOption: (CustomerSortOption) -> Unit,
     onSelectCustomer: (Customer) -> Unit,
     onViewCustomerOnMap: (Customer) -> Unit,
+    onMarkCustomerStatus: (Customer) -> Unit,
     onRefreshSync: () -> Unit,
     onRefreshLocation: () -> Unit,
     onAddCustomerClick: () -> Unit,
@@ -108,7 +116,6 @@ fun DaftarPelangganScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.statusBars)
     ) {
         Column(
             modifier = Modifier
@@ -204,7 +211,11 @@ fun DaftarPelangganScreen(
                 }
             }
 
-            if (!uiState.config.isConnected && uiState.allCustomers.isEmpty()) {
+            val isFetchingDataset = uiState.isInitialCustomersLoading ||
+                uiState.isLoadingLargeDataset ||
+                uiState.syncState is SyncUiState.Loading
+
+            if (!uiState.config.isConnected && uiState.allCustomers.isEmpty() && !isFetchingDataset) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -218,28 +229,71 @@ fun DaftarPelangganScreen(
                     )
                 }
             } else {
-                // Summary Strip
+                // Summary Strip (ringkas & mudah dipahami)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     SummaryStatPill(
                         icon = Icons.Rounded.People,
-                        label = "Total Pelanggan",
-                        value = uiState.allCustomers.size.toString(),
+                        label = "Total TO",
+                        value = if (uiState.isInitialCustomersLoading && uiState.allCustomers.isEmpty()) {
+                            "…"
+                        } else {
+                            uiState.allCustomers.size.toString()
+                        },
                         modifier = Modifier.weight(1f)
                     )
                     SummaryStatPill(
                         icon = Icons.Rounded.LocationOn,
                         label = "Terpetakan",
-                        value = "${uiState.mappedCount} titik",
+                        value = if (uiState.isInitialCustomersLoading && uiState.allCustomers.isEmpty()) {
+                            "…"
+                        } else {
+                            uiState.mappedCount.toString()
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SummaryStatPill(
+                        icon = Icons.Rounded.CheckCircle,
+                        label = "Selesai",
+                        value = if (uiState.isInitialCustomersLoading && uiState.allCustomers.isEmpty()) {
+                            "…"
+                        } else {
+                            uiState.completedCount.toString()
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (isFetchingDataset) {
+                    val bannerTitle = when {
+                        uiState.isInitialCustomersLoading && uiState.allCustomers.isEmpty() ->
+                            "Mengambil data pelanggan dari Database Online…"
+                        uiState.datasetLoadProgress.isNotBlank() ->
+                            "Memuat Database Skala Besar"
+                        else ->
+                            "Menyinkronkan Database Pelanggan…"
+                    }
+                    val bannerSubtitle = uiState.datasetLoadProgress.ifBlank {
+                        if (uiState.allCustomers.isEmpty()) {
+                            "Menyiapkan daftar TO P2TL dan titik koordinat…"
+                        } else {
+                            "${uiState.allCustomers.size} data sudah siap ditampilkan, melanjutkan sinkronisasi…"
+                        }
+                    }
+                    LargeDatasetProgressBanner(
+                        title = bannerTitle,
+                        subtitle = bannerSubtitle,
+                        progressFraction = uiState.datasetLoadFraction,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
 
                 // Search & Sort Row
                 Row(
@@ -321,20 +375,44 @@ fun DaftarPelangganScreen(
                     }
                 }
 
-                // Category Chips
-                if (uiState.categories.size > 1) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        uiState.categories.forEach { cat ->
+                // Filter Status TO & Kategori dalam satu baris ringkas
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf("Semua", "Belum", "Selesai").forEach { statusOption ->
+                        FilterChip(
+                            selected = uiState.statusFilter == statusOption,
+                            onClick = { onSelectStatusFilter(statusOption) },
+                            label = {
+                                Text(
+                                    when (statusOption) {
+                                        "Belum" -> "Belum (${uiState.pendingCount})"
+                                        "Selesai" -> "Selesai (${uiState.completedCount})"
+                                        else -> "Semua Status"
+                                    }
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onSecondary
+                            ),
+                            modifier = Modifier.testTag("list_status_chip_$statusOption")
+                        )
+                    }
+                    if (uiState.categories.size > 1) {
+                        uiState.categories.filterNot { it == "Semua" }.forEach { cat ->
+                            val isSelected = uiState.selectedCategory == cat
                             FilterChip(
-                                selected = uiState.selectedCategory == cat,
-                                onClick = { onSelectCategory(cat) },
+                                selected = isSelected,
+                                onClick = {
+                                    onSelectCategory(if (isSelected) "Semua" else cat)
+                                },
                                 label = { Text(cat) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary,
@@ -348,7 +426,26 @@ fun DaftarPelangganScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                if (uiState.filteredCustomers.isEmpty()) {
+                if (uiState.filteredCustomers.isEmpty() && isFetchingDataset) {
+                    val shimmerBrush = rememberShimmerBrush()
+                    LazyColumn(
+                        userScrollEnabled = false,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("customer_list_skeleton"),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 8.dp,
+                            bottom = 96.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(count = 6, key = { idx -> "skeleton_$idx" }) {
+                            CustomerCardSkeleton(brush = shimmerBrush)
+                        }
+                    }
+                } else if (uiState.filteredCustomers.isEmpty()) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -373,12 +470,16 @@ fun DaftarPelangganScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (uiState.searchQuery.isNotBlank() || uiState.selectedCategory != "Semua") {
+                        if (uiState.searchQuery.isNotBlank() ||
+                            uiState.selectedCategory != "Semua" ||
+                            uiState.statusFilter != "Semua"
+                        ) {
                             Spacer(modifier = Modifier.height(10.dp))
                             TextButton(
                                 onClick = {
                                     onSearchQueryChange("")
                                     onSelectCategory("Semua")
+                                    onSelectStatusFilter("Semua")
                                 }
                             ) {
                                 Text("Reset Filter")
@@ -386,7 +487,38 @@ fun DaftarPelangganScreen(
                         }
                     }
                 } else {
+                    val listState = rememberLazyListState()
+                    var visibleLimit by remember(
+                        uiState.searchQuery,
+                        uiState.selectedCategory,
+                        uiState.statusFilter,
+                        uiState.sortOption
+                    ) {
+                        mutableIntStateOf(150)
+                    }
+                    val visibleCustomers = remember(uiState.filteredCustomers, visibleLimit) {
+                        if (uiState.filteredCustomers.size <= visibleLimit) {
+                            uiState.filteredCustomers
+                        } else {
+                            uiState.filteredCustomers.take(visibleLimit)
+                        }
+                    }
+                    val hasMoreRows = visibleCustomers.size < uiState.filteredCustomers.size
+                    val shouldAutoLoadMore by remember(visibleCustomers.size, uiState.filteredCustomers.size) {
+                        derivedStateOf {
+                            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                            visibleCustomers.size < uiState.filteredCustomers.size &&
+                                lastVisible >= (visibleCustomers.size - 20).coerceAtLeast(0)
+                        }
+                    }
+                    LaunchedEffect(shouldAutoLoadMore) {
+                        if (shouldAutoLoadMore) {
+                            visibleLimit = (visibleLimit + 150).coerceAtMost(uiState.filteredCustomers.size)
+                        }
+                    }
+
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("customers_lazy_list"),
@@ -399,7 +531,7 @@ fun DaftarPelangganScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         items(
-                            items = uiState.filteredCustomers,
+                            items = visibleCustomers,
                             key = { it.id }
                         ) { customer ->
                             val dist = if (uiState.userLocation != null && customer.hasValidCoordinates) {
@@ -418,8 +550,47 @@ fun DaftarPelangganScreen(
                                 onViewOnMap = { onViewCustomerOnMap(customer) },
                                 onNavigate = { LocationAndIntentHelper.openGoogleMapsNavigation(context, customer) },
                                 onCall = { LocationAndIntentHelper.openDialer(context, customer.phone) },
-                                onWhatsApp = { LocationAndIntentHelper.openWhatsApp(context, customer.phone, customer.name) }
+                                onWhatsApp = { LocationAndIntentHelper.openWhatsApp(context, customer.phone, customer.name) },
+                                onMarkStatus = { onMarkCustomerStatus(customer) }
                             )
+                        }
+
+                        if (hasMoreRows) {
+                            item(key = "load_more_customers_footer") {
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(14.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "Menampilkan ${visibleCustomers.size} dari ${uiState.filteredCustomers.size} data TO",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        OutlinedButton(
+                                            onClick = {
+                                                visibleLimit = (visibleLimit + 150)
+                                                    .coerceAtMost(uiState.filteredCustomers.size)
+                                            },
+                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        ) {
+                                            Text("Muat +150 Data Lagi")
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (uiState.isLoadingLargeDataset) {
+                            item(key = "streaming_more_skeleton_footer") {
+                                val shimmerBrush = rememberShimmerBrush()
+                                CustomerCardSkeleton(brush = shimmerBrush)
+                            }
                         }
                     }
                 }

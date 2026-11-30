@@ -14,6 +14,11 @@ data class ChatMessage(
     val isQuestion: Boolean = false,
     val referencedIdPel: String = "",
     val referencedCustomerName: String = "",
+    val replyToMessageId: String = "",
+    val replyToSenderName: String = "",
+    val replyToSenderUsername: String = "",
+    val replyToText: String = "",
+    val mentionedUsernames: List<String> = emptyList(),
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -32,5 +37,10 @@ data class ToNotificationEvent(
     val message: String,
     val addedCount: Int = 1,
     val timestampMs: Long = System.currentTimeMillis(),
-    val isRead: Boolean = false
+    val isRead: Boolean = false,
+    val eventType: String = "TO_NEW",
+    val customerId: String = "",
+    val statusLabel: String = "",
+    val reason: String = "",
+    val actorName: String = ""
 )

@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,18 +14,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -30,21 +32,24 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PinDrop
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledIconButton
@@ -63,18 +68,29 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.example.model.ChatMessage
 import com.example.model.Customer
@@ -83,29 +99,47 @@ import com.example.model.UserRole
 import com.example.ui.CustomerUiState
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val OnlineGreen = Color(0xFF16A34A)
 private val OfflineGray = Color(0xFF94A3B8)
+private val ActiveMentionRegex = Regex("""(?:^|\s)@([a-zA-Z0-9._-]{0,32})$""")
+private val HighlightMentionRegex = Regex("""@[a-zA-Z0-9._-]{3,32}""")
 
 @Composable
 fun ChatScreen(
     uiState: CustomerUiState,
-    onSendMessage: (text: String, isQuestion: Boolean, referencedCustomer: Customer?) -> Unit,
+    onSendMessage: (text: String, isQuestion: Boolean, referencedCustomer: Customer?, replyTo: ChatMessage?) -> Unit,
     onToggleChatDisabled: (Boolean) -> Unit,
+    onClearAllChat: () -> Unit,
     onRefreshChat: () -> Unit,
     onOpenCustomerDetail: (Customer) -> Unit,
+    onChatVisibilityChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    DisposableEffect(Unit) {
+        onChatVisibilityChange(true)
+        onDispose { onChatVisibilityChange(false) }
+    }
+
     var messageDraft by remember { mutableStateOf("") }
     var isQuestion by remember { mutableStateOf(false) }
     var attachedCustomer by remember { mutableStateOf<Customer?>(null) }
+    var replyingTo by remember { mutableStateOf<ChatMessage?>(null) }
     var showCustomerPicker by remember { mutableStateOf(false) }
     var showOnlineUsersExpanded by remember { mutableStateOf(false) }
+    var showClearChatConfirm by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+
     LaunchedEffect(uiState.chatMessages.size) {
         if (uiState.chatMessages.isNotEmpty()) {
             listState.animateScrollToItem(uiState.chatMessages.lastIndex)
@@ -120,12 +154,26 @@ fun ChatScreen(
         )
     }
 
+    val mentionQuery = remember(messageDraft) {
+        ActiveMentionRegex.find(messageDraft)?.groupValues?.getOrNull(1)
+    }
+    val mentionSuggestions = remember(mentionQuery, sortedUsers, uiState.currentUser?.id) {
+        val q = mentionQuery ?: return@remember emptyList()
+        val ql = q.trim().lowercase(Locale.US)
+        sortedUsers.filter { u ->
+            u.id != uiState.currentUser?.id && (
+                ql.isEmpty() ||
+                    u.username.lowercase(Locale.US).contains(ql) ||
+                    u.fullName.lowercase(Locale.US).contains(ql)
+                )
+        }.take(6)
+    }
+
     val canSend = !uiState.chatConfig.isChatDisabled || uiState.isAdmin
 
     Column(
         modifier = modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.statusBars)
             .imePadding()
     ) {
         Column(
@@ -134,69 +182,17 @@ fun ChatScreen(
                 .widthIn(max = 780.dp)
                 .align(Alignment.CenterHorizontally)
         ) {
-            // Header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Forum,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = "Chat Tim P2TL",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-                        Text(
-                            text = "Interaksi & tanya jawab ULP CICURUG",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = onRefreshChat,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("chat_refresh_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Sync,
-                        contentDescription = "Muat ulang chat & status online",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-
-            // Online & Total Users Presence Card (including Admin)
+            // Simple Compact Active Users & Controls Bar
             Card(
                 shape = MaterialTheme.shapes.medium,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
                     .testTag("chat_presence_card")
             ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -206,7 +202,7 @@ fun ChatScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Surface(
@@ -225,39 +221,57 @@ fun ChatScreen(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "${uiState.onlineUsersCount} Online",
+                                        text = "${uiState.onlineUsersCount} User Aktif",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
                                         color = OnlineGreen
                                     )
                                 }
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "dari ${uiState.totalActiveUsersCount} terdaftar",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (uiState.isAdmin && uiState.chatMessages.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { showClearChatConfirm = true },
+                                    enabled = uiState.isNetworkOnline && !uiState.isSavingMutation,
+                                    modifier = Modifier.size(36.dp).testTag("chat_clear_all_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteSweep,
+                                        contentDescription = "Bersihkan chat",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = onRefreshChat,
+                                modifier = Modifier.size(36.dp).testTag("chat_refresh_button")
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.People,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Total ${uiState.totalActiveUsersCount} user (Admin: ${uiState.onlineAdminsCount}/${uiState.totalAdminsCount} online)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    imageVector = Icons.Rounded.Sync,
+                                    contentDescription = "Muat ulang chat",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
+                            Icon(
+                                imageVector = if (showOnlineUsersExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = "Lihat daftar user aktif",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                        Icon(
-                            imageVector = if (showOnlineUsersExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = "Tampilkan daftar user online",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
 
                     AnimatedVisibility(visible = showOnlineUsersExpanded) {
-                        Column(modifier = Modifier.padding(top = 10.dp)) {
+                        Column(modifier = Modifier.padding(top = 8.dp)) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             Spacer(modifier = Modifier.height(8.dp))
                             Row(
@@ -271,7 +285,13 @@ fun ChatScreen(
                                     PresenceUserChip(
                                         user = user,
                                         isOnline = isOnline,
-                                        isSelf = user.id == uiState.currentUser?.id
+                                        isSelf = user.id == uiState.currentUser?.id,
+                                        onClick = {
+                                            if (user.id != uiState.currentUser?.id && canSend) {
+                                                val prefix = if (messageDraft.isNotBlank() && !messageDraft.endsWith(" ")) " " else ""
+                                                messageDraft = "$messageDraft$prefix@${user.username} "
+                                            }
+                                        }
                                     )
                                 }
                             }
@@ -280,59 +300,39 @@ fun ChatScreen(
                 }
             }
 
-            // Admin Chat Temporary Disable Control
+            // Admin Chat Lock Toggle (Compact)
             if (uiState.isAdmin) {
-                Spacer(modifier = Modifier.height(8.dp))
                 Surface(
                     shape = MaterialTheme.shapes.medium,
                     color = if (uiState.chatConfig.isChatDisabled) {
-                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
                     } else {
-                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f)
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
                     },
-                    border = BorderStroke(
-                        1.dp,
-                        if (uiState.chatConfig.isChatDisabled) MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
-                        else MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
-                    ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp)
+                        .padding(horizontal = 12.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                             Icon(
                                 imageVector = Icons.Rounded.Block,
                                 contentDescription = null,
                                 tint = if (uiState.chatConfig.isChatDisabled) MaterialTheme.colorScheme.error
-                                else MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.size(18.dp)
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Column {
-                                Text(
-                                    text = "Nonaktifkan Chat Sementara",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                                Text(
-                                    text = if (uiState.chatConfig.isChatDisabled) {
-                                        "User tidak bisa kirim pesan saat ini"
-                                    } else {
-                                        "Semua user dapat berinteraksi"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = if (uiState.chatConfig.isChatDisabled) "Chat Dikunci Admin" else "Kunci Chat Sementara",
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                         Switch(
                             checked = uiState.chatConfig.isChatDisabled,
@@ -342,18 +342,16 @@ fun ChatScreen(
                     }
                 }
             } else if (uiState.chatConfig.isChatDisabled) {
-                // Non-admin disabled notice banner
-                Spacer(modifier = Modifier.height(8.dp))
                 Surface(
                     shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp)
+                        .padding(horizontal = 12.dp)
                         .testTag("chat_disabled_banner")
                 ) {
                     Row(
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
@@ -374,7 +372,7 @@ fun ChatScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
             // Message List
             Box(modifier = Modifier.weight(1f)) {
@@ -399,19 +397,44 @@ fun ChatScreen(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Kirim pesan atau tanyakan kondisi TO P2TL di lapangan kepada rekan tim atau Admin.",
+                            text = "Kirim pesan, sebut rekan dengan @username, atau geser kanan pesan untuk membalas.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 } else {
+                    val referencedCustomersByKey = remember(uiState.chatMessages, uiState.allCustomers) {
+                        val neededKeys = HashSet<String>()
+                        for (m in uiState.chatMessages) {
+                            val k = m.referencedIdPel.trim().lowercase()
+                            if (k.isNotBlank()) neededKeys.add(k)
+                        }
+                        if (neededKeys.isEmpty()) {
+                            emptyMap()
+                        } else {
+                            val map = HashMap<String, Customer>(neededKeys.size * 2)
+                            for (c in uiState.allCustomers) {
+                                val idPel = c.idPelanggan.trim().lowercase()
+                                val docId = c.id.trim().lowercase()
+                                if (idPel in neededKeys) map[idPel] = c
+                                if (docId in neededKeys) map[docId] = c
+                                if (map.size >= neededKeys.size) break
+                            }
+                            map
+                        }
+                    }
+
+                    val messageIndexById = remember(uiState.chatMessages) {
+                        uiState.chatMessages.mapIndexed { idx, m -> m.id to idx }.toMap()
+                    }
+
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("chat_messages_list"),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(
                             items = uiState.chatMessages,
@@ -419,18 +442,86 @@ fun ChatScreen(
                         ) { msg ->
                             val isMe = msg.senderId == uiState.currentUser?.id ||
                                 msg.senderUsername.equals(uiState.currentUser?.username, ignoreCase = true)
-                            val linkedCustomer = remember(msg.referencedIdPel, uiState.allCustomers) {
-                                if (msg.referencedIdPel.isBlank()) null
-                                else uiState.allCustomers.find {
-                                    it.idPelanggan.equals(msg.referencedIdPel, ignoreCase = true) ||
-                                        it.id.equals(msg.referencedIdPel, ignoreCase = true)
-                                }
-                            }
-                            ChatMessageBubble(
+                            val linkedCustomer = referencedCustomersByKey[msg.referencedIdPel.trim().lowercase()]
+                            SwipeableReplyChatBubble(
                                 message = msg,
                                 isMe = isMe,
+                                canReply = canSend,
+                                onReply = {
+                                    replyingTo = msg
+                                },
+                                onQuotedMessageClick = { targetId ->
+                                    val targetIdx = messageIndexById[targetId]
+                                    if (targetIdx != null) {
+                                        coroutineScope.launch {
+                                            listState.animateScrollToItem(targetIdx)
+                                        }
+                                    }
+                                },
                                 onReferenceClick = linkedCustomer?.let { c -> { onOpenCustomerDetail(c) } }
                             )
+                        }
+                    }
+                }
+            }
+
+            // @Mention Autocomplete Strip
+            AnimatedVisibility(visible = mentionSuggestions.isNotEmpty() && canSend) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        mentionSuggestions.forEach { user ->
+                            val isOnline = uiState.onlineUserIds.contains(user.id)
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                modifier = Modifier
+                                    .clickable {
+                                        messageDraft = ActiveMentionRegex.replace(messageDraft) { m ->
+                                            val leadingSpace = if (m.value.startsWith(" ")) " " else ""
+                                            "$leadingSpace@${user.username} "
+                                        }
+                                    }
+                                    .testTag("mention_suggestion_${user.username}")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isOnline) OnlineGreen else OfflineGray)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "@${user.username}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = user.fullName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -447,8 +538,65 @@ fun ChatScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
+                    // WhatsApp-style Reply Preview Bar
+                    AnimatedVisibility(visible = replyingTo != null) {
+                        replyingTo?.let { target ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                                    .testTag("chat_reply_preview_bar")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .height(30.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(MaterialTheme.colorScheme.primary)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Membalas ${target.senderName} (@${target.senderUsername})",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = target.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { replyingTo = null },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Batalkan balasan",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -456,12 +604,12 @@ fun ChatScreen(
                             selected = isQuestion,
                             enabled = canSend,
                             onClick = { isQuestion = !isQuestion },
-                            label = { Text("Tanya TO?", style = MaterialTheme.typography.labelSmall) },
+                            label = { Text("Tanya TO", style = MaterialTheme.typography.labelSmall) },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Rounded.HelpOutline,
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                             },
                             colors = FilterChipDefaults.filterChipColors(
@@ -496,10 +644,28 @@ fun ChatScreen(
                                 Icon(
                                     imageVector = if (attachedCustomer != null) Icons.Rounded.Close else Icons.Rounded.AttachFile,
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                             },
                             modifier = Modifier.testTag("chat_attach_to_chip")
+                        )
+
+                        FilterChip(
+                            selected = mentionQuery != null,
+                            enabled = canSend && sortedUsers.size > 1,
+                            onClick = {
+                                val prefix = if (messageDraft.isNotBlank() && !messageDraft.endsWith(" ")) " " else ""
+                                messageDraft = "$messageDraft$prefix@"
+                            },
+                            label = { Text("Sebut @", style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.AlternateEmail,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            },
+                            modifier = Modifier.testTag("chat_mention_chip")
                         )
                     }
 
@@ -517,12 +683,11 @@ fun ChatScreen(
                             placeholder = {
                                 Text(
                                     if (!canSend) "Chat dinonaktifkan sementara oleh Admin"
-                                    else if (isQuestion) "Tulis pertanyaan untuk tim / Admin…"
-                                    else "Tulis pesan diskusi…"
+                                    else "Tulis pesan, ketik @nama, atau geser kanan untuk balas…"
                                 )
                             },
                             maxLines = 3,
-                            shape = RoundedCornerShape(20.dp),
+                            shape = RoundedCornerShape(22.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
                                 unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
@@ -535,10 +700,11 @@ fun ChatScreen(
                         FilledIconButton(
                             onClick = {
                                 if (messageDraft.isNotBlank()) {
-                                    onSendMessage(messageDraft, isQuestion, attachedCustomer)
+                                    onSendMessage(messageDraft, isQuestion, attachedCustomer, replyingTo)
                                     messageDraft = ""
                                     isQuestion = false
                                     attachedCustomer = null
+                                    replyingTo = null
                                 }
                             },
                             enabled = canSend && messageDraft.isNotBlank(),
@@ -573,13 +739,43 @@ fun ChatScreen(
             }
         )
     }
+
+    if (showClearChatConfirm && uiState.isAdmin) {
+        AlertDialog(
+            onDismissRequest = { showClearChatConfirm = false },
+            title = { Text("Bersihkan Semua Chat?") },
+            text = {
+                Text(
+                    "Seluruh ${uiState.chatMessages.size} pesan chat tim yang tersimpan di Database Online SQL akan dihapus permanen. Hanya Admin yang memiliki akses ini."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearChatConfirm = false
+                        onClearAllChat()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("chat_clear_confirm_button")
+                ) {
+                    Text("Bersihkan Chat")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearChatConfirm = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun PresenceUserChip(
     user: UserAccount,
     isOnline: Boolean,
-    isSelf: Boolean
+    isSelf: Boolean,
+    onClick: () -> Unit
 ) {
     val isAdmin = user.role == UserRole.ADMIN
     Surface(
@@ -589,7 +785,8 @@ private fun PresenceUserChip(
         border = BorderStroke(
             1.dp,
             if (isOnline) OnlineGreen.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant
-        )
+        ),
+        modifier = Modifier.clickable(enabled = !isSelf, onClick = onClick)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -600,11 +797,11 @@ private fun PresenceUserChip(
                     fullName = user.fullName,
                     profilePhotoUri = user.profilePhotoUri,
                     isAdmin = isAdmin,
-                    size = 30.dp
+                    size = 28.dp
                 )
                 Box(
                     modifier = Modifier
-                        .size(10.dp)
+                        .size(9.dp)
                         .align(Alignment.BottomEnd)
                         .clip(CircleShape)
                         .background(Color.White)
@@ -623,7 +820,7 @@ private fun PresenceUserChip(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${user.role.shortLabel} • ${if (isOnline) "Online" else "Offline"}",
+                    text = "@${user.username} • ${if (isOnline) "Aktif" else "Offline"}",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (isOnline) OnlineGreen else MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -633,14 +830,105 @@ private fun PresenceUserChip(
 }
 
 @Composable
+private fun SwipeableReplyChatBubble(
+    message: ChatMessage,
+    isMe: Boolean,
+    canReply: Boolean,
+    onReply: () -> Unit,
+    onQuotedMessageClick: (String) -> Unit,
+    onReferenceClick: (() -> Unit)?
+) {
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val offsetX = remember(message.id) { Animatable(0f) }
+    val maxSwipePx = with(density) { 64.dp.toPx() }
+    val triggerSwipePx = with(density) { 38.dp.toPx() }
+    var triggeredThisSwipe by remember { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        val progress = (offsetX.value / triggerSwipePx).coerceIn(0f, 1f)
+        if (progress > 0.05f) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = progress),
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 6.dp)
+                    .size(34.dp)
+                    .alpha(progress)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Reply,
+                        contentDescription = "Balas",
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                .pointerInput(message.id, canReply) {
+                    if (!canReply) return@pointerInput
+                    detectHorizontalDragGestures(
+                        onDragStart = { triggeredThisSwipe = false },
+                        onHorizontalDrag = { _, dragAmount ->
+                            if (dragAmount > 0f || offsetX.value > 0f) {
+                                val next = (offsetX.value + dragAmount).coerceIn(0f, maxSwipePx)
+                                scope.launch { offsetX.snapTo(next) }
+                                if (!triggeredThisSwipe && next >= triggerSwipePx) {
+                                    triggeredThisSwipe = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onReply()
+                                }
+                            }
+                        },
+                        onDragEnd = {
+                            scope.launch {
+                                offsetX.animateTo(0f, animationSpec = spring())
+                            }
+                        },
+                        onDragCancel = {
+                            scope.launch {
+                                offsetX.animateTo(0f, animationSpec = spring())
+                            }
+                        }
+                    )
+                }
+        ) {
+            ChatMessageBubble(
+                message = message,
+                isMe = isMe,
+                canReply = canReply,
+                onReply = onReply,
+                onQuotedMessageClick = onQuotedMessageClick,
+                onReferenceClick = onReferenceClick
+            )
+        }
+    }
+}
+
+@Composable
 private fun ChatMessageBubble(
     message: ChatMessage,
     isMe: Boolean,
+    canReply: Boolean,
+    onReply: () -> Unit,
+    onQuotedMessageClick: (String) -> Unit,
     onReferenceClick: (() -> Unit)?
 ) {
     val isSenderAdmin = message.senderRole == UserRole.ADMIN
     val formattedTime = remember(message.timestampMs) {
-        SimpleDateFormat("HH:mm • dd/MM", Locale.getDefault()).format(Date(message.timestampMs))
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestampMs))
+    }
+    val mentionColor = MaterialTheme.colorScheme.primary
+    val annotatedBody = remember(message.message, mentionColor) {
+        buildMentionAnnotatedText(message.message, mentionColor)
     }
 
     Row(
@@ -653,7 +941,7 @@ private fun ChatMessageBubble(
                 fullName = message.senderName,
                 profilePhotoUri = message.senderPhotoUri,
                 isAdmin = isSenderAdmin,
-                size = 34.dp
+                size = 32.dp
             )
             Spacer(modifier = Modifier.width(8.dp))
         }
@@ -674,29 +962,29 @@ private fun ChatMessageBubble(
             tonalElevation = if (isMe) 1.dp else 0.dp,
             modifier = Modifier.widthIn(max = 520.dp)
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = if (isMe) "${message.senderName} (Anda)" else message.senderName,
+                        text = if (isMe) "Anda" else message.senderName,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
                         color = if (isMe) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
                     )
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = if (isSenderAdmin) MaterialTheme.colorScheme.secondaryContainer
-                        else MaterialTheme.colorScheme.surfaceVariant
-                    ) {
-                        Text(
-                            text = if (isSenderAdmin) "Admin" else "User",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isSenderAdmin) MaterialTheme.colorScheme.onSecondaryContainer
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                        )
+                    if (isSenderAdmin) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = "Admin",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
                     }
                     if (message.isQuestion) {
                         Surface(
@@ -709,6 +997,49 @@ private fun ChatMessageBubble(
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                             )
+                        }
+                    }
+                }
+
+                // Quoted Reply Block (WhatsApp style)
+                if (message.replyToMessageId.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onQuotedMessageClick(message.replyToMessageId) }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(28.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = message.replyToSenderName.ifBlank { "@${message.replyToSenderUsername}" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = message.replyToText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
@@ -747,17 +1078,60 @@ private fun ChatMessageBubble(
 
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = message.message,
+                    text = annotatedBody,
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (isMe) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = formattedTime,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = formattedTime,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (canReply) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onReply)
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Reply,
+                                contentDescription = "Balas pesan",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "Balas",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
             }
+        }
+    }
+}
+
+private fun buildMentionAnnotatedText(text: String, mentionColor: Color): AnnotatedString {
+    return buildAnnotatedString {
+        append(text)
+        HighlightMentionRegex.findAll(text).forEach { match ->
+            addStyle(
+                style = SpanStyle(
+                    color = mentionColor,
+                    fontWeight = FontWeight.Bold
+                ),
+                start = match.range.first,
+                end = match.range.last + 1
+            )
         }
     }
 }
@@ -769,14 +1143,28 @@ private fun AttachCustomerDialog(
     onSelect: (Customer) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
-    val filtered = remember(customers, query) {
+    var filtered by remember { mutableStateOf(customers.take(40)) }
+
+    LaunchedEffect(customers, query) {
         val q = query.trim().lowercase()
-        if (q.isBlank()) customers.take(40)
-        else customers.filter {
-            it.name.lowercase().contains(q) ||
-                it.idPelanggan.lowercase().contains(q) ||
-                it.gardu.lowercase().contains(q)
-        }.take(40)
+        if (q.isNotBlank()) delay(150L)
+        filtered = withContext(Dispatchers.Default) {
+            if (q.isBlank()) {
+                customers.take(40)
+            } else {
+                val out = ArrayList<Customer>(40)
+                for (c in customers) {
+                    if (c.name.lowercase().contains(q) ||
+                        c.idPelanggan.lowercase().contains(q) ||
+                        c.gardu.lowercase().contains(q)
+                    ) {
+                        out.add(c)
+                        if (out.size >= 40) break
+                    }
+                }
+                out
+            }
+        }
     }
 
     AlertDialog(

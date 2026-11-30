@@ -100,6 +100,44 @@ class GoogleSheetsRepository(
         }
     }
 
+    suspend fun fetchCustomersFromGoogleSheetLink(rawUrl: String): Result<SyncResult> =
+        withContext(Dispatchers.IO) {
+            try {
+                val parsedCfg = GoogleSheetUrlParser.parseInput(rawUrl).getOrElse {
+                    return@withContext Result.failure(it)
+                }
+                when (parsedCfg.mode) {
+                    ConnectionMode.PUBLIC_SHEET -> {
+                        val csvUrl = GoogleSheetUrlParser.buildCsvExportUrl(parsedCfg)
+                        val csvBody = executeGetWithSafeRedirects(csvUrl)
+                        if (looksLikeGoogleLoginHtml(csvBody)) {
+                            return@withContext Result.failure(
+                                IllegalStateException(
+                                    "Spreadsheet masih bersifat pribadi. Buka Bagikan di Google Sheets lalu pilih 'Siapa saja yang memiliki link (Pelihat)'."
+                                )
+                            )
+                        }
+                        val (parsed, diagnostics) = CsvParser.parseCustomersCsv(csvBody)
+                        Result.success(SyncResult(parsed, diagnostics))
+                    }
+                    ConnectionMode.APPS_SCRIPT -> {
+                        val body = executeGetWithSafeRedirects(parsedCfg.appsScriptUrl)
+                        if (looksLikeGoogleLoginHtml(body)) {
+                            return@withContext Result.failure(
+                                IllegalStateException(
+                                    "Apps Script memerlukan akses publik ('Siapa saja')."
+                                )
+                            )
+                        }
+                        Result.success(parseAppsScriptJson(body))
+                    }
+                    else -> Result.failure(IllegalArgumentException("Format tautan Google Sheets tidak didukung."))
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
     suspend fun createCustomer(appsScriptUrl: String, customer: Customer): Result<Unit> =
         mutateAppsScript(appsScriptUrl, "create", customer)
 

@@ -535,4 +535,17 @@ test("Invited user can join workspace and chatDisabled rule blocks non-admin cha
       updatedAt: new Date(Date.now() - 100),
     })
   );
+
+  // Petugas CANNOT delete or clear chat messages (even their own)
+  await assertFails(
+    petugasDb.collection("workspaces").doc(WORKSPACE_ID).collection("chat_messages").doc("msg_1").delete()
+  );
+
+  // Admin CAN delete / clear chat messages
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(WORKSPACE_ID).collection("chat_messages").doc("msg_1").delete()
+  );
+  await assertSucceeds(
+    adminDb.collection("workspaces").doc(WORKSPACE_ID).collection("chat_messages").doc("msg_3").delete()
+  );
 });

@@ -445,12 +445,13 @@ class FirestoreDatabaseRepository(
         )
     }
 
-    fun observeCustomers(workspaceId: String): Flow<List<Customer>> = flow {
+    fun observeCustomers(workspaceId: String, liveLimit: Long = 2_500L): Flow<List<Customer>> = flow {
         val uid = requireUserId()
         val path = "workspaces/$workspaceId/customers"
         emitAll(
             db.collection("workspaces").document(workspaceId).collection("customers")
                 .whereArrayContains("memberUids", uid)
+                .limit(liveLimit)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(
@@ -472,12 +473,56 @@ class FirestoreDatabaseRepository(
         )
     }
 
+    suspend fun fetchAllCustomersPaged(
+        workspaceId: String,
+        pageSize: Long = 1_500L,
+        maxTotal: Int = 100_000,
+        onPageLoaded: suspend (loadedSoFar: Int, batch: List<Customer>) -> Unit = { _, _ -> }
+    ): Result<List<Customer>> {
+        val path = "workspaces/$workspaceId/customers"
+        return try {
+            val uid = requireUserId()
+            val col = db.collection("workspaces").document(workspaceId).collection("customers")
+            val all = ArrayList<Customer>()
+            var lastSnapshot: DocumentSnapshot? = null
+
+            while (all.size < maxTotal) {
+                var query = col.whereArrayContains("memberUids", uid).limit(pageSize)
+                if (lastSnapshot != null) {
+                    query = query.startAfter(lastSnapshot)
+                }
+                val snap = query.get().await()
+                val docs = snap.documents
+                if (docs.isEmpty()) break
+
+                val pageCustomers = docs.mapNotNull { d ->
+                    d.toObject(
+                        FirestoreCustomer::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )?.toCustomer()
+                }
+                all.addAll(pageCustomers)
+                onPageLoaded(all.size, pageCustomers)
+
+                if (docs.size < pageSize) break
+                lastSnapshot = docs.last()
+            }
+            Result.success(all)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
     fun observeChatMessages(workspaceId: String): Flow<List<ChatMessage>> = flow {
         val uid = requireUserId()
         val path = "workspaces/$workspaceId/chat_messages"
         emitAll(
             db.collection("workspaces").document(workspaceId).collection("chat_messages")
                 .whereArrayContains("memberUids", uid)
+                .limit(1_000L)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(
@@ -563,17 +608,33 @@ class FirestoreDatabaseRepository(
         workspaceId: String,
         ownerId: String,
         memberUids: List<String>,
-        customers: List<Customer>
+        customers: List<Customer>,
+        knownExistingIds: Set<String> = emptySet(),
+        onProgress: suspend (done: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<Int> {
         val path = "workspaces/$workspaceId/customers"
         return try {
             val uid = requireUserId()
             val resolvedMembers = (memberUids + ownerId + uid).distinct().take(50)
             val col = db.collection("workspaces").document(workspaceId).collection("customers")
-            val existingIds = runCatching {
-                col.whereArrayContains("memberUids", uid).get().await().documents.map { it.id }.toSet()
-            }.getOrDefault(emptySet())
+            val existingIds = HashSet<String>(knownExistingIds)
 
+            if (existingIds.isEmpty()) {
+                var lastSnap: DocumentSnapshot? = null
+                while (true) {
+                    var q = col.whereArrayContains("memberUids", uid).limit(2_000L)
+                    if (lastSnap != null) q = q.startAfter(lastSnap)
+                    val snap = runCatching { q.get().await() }.getOrNull() ?: break
+                    val docs = snap.documents
+                    if (docs.isEmpty()) break
+                    docs.forEach { existingIds.add(it.id) }
+                    if (docs.size < 2_000) break
+                    lastSnap = docs.last()
+                }
+            }
+
+            var processed = 0
+            val total = customers.size
             val chunks = customers.chunked(350)
             for (chunk in chunks) {
                 val batch = db.batch()
@@ -583,10 +644,13 @@ class FirestoreDatabaseRepository(
                     if (existingIds.contains(docId)) {
                         batch.update(docRef, FirestoreCustomer.toUpdateMap(resolvedMembers, customer))
                     } else {
+                        existingIds.add(docId)
                         batch.set(docRef, FirestoreCustomer.toCreateMap(workspaceId, uid, resolvedMembers, customer))
                     }
                 }
                 batch.commit().await()
+                processed += chunk.size
+                onProgress(processed, total)
             }
             Result.success(customers.size)
         } catch (e: CancellationException) {
@@ -724,6 +788,30 @@ class FirestoreDatabaseRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun clearAllChatMessages(workspaceId: String): Result<Int> {
+        val colPath = "workspaces/$workspaceId/chat_messages"
+        return try {
+            val uid = requireUserId()
+            val col = db.collection("workspaces").document(workspaceId).collection("chat_messages")
+            var deletedCount = 0
+            while (true) {
+                val docs = col.whereArrayContains("memberUids", uid).limit(350L).get().await().documents
+                if (docs.isEmpty()) break
+                val batch = db.batch()
+                docs.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+                deletedCount += docs.size
+                if (docs.size < 350) break
+            }
+            Result.success(deletedCount)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, colPath)
             Result.failure(e)
         }
     }
