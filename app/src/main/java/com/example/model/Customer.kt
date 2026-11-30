@@ -1,0 +1,134 @@
+package com.example.model
+
+import kotlinx.serialization.Serializable
+import java.util.Locale
+import kotlin.math.abs
+
+@Serializable
+data class Customer(
+    val id: String,
+    val no: String = "",
+    val idPelanggan: String = "",
+    val name: String,
+    val address: String = "",
+    val tarif: String = "",
+    val daya: String = "",
+    val gardu: String = "",
+    val tiang: String = "",
+    val phone: String = "",
+    val email: String = "",
+    val category: String = "Normal",
+    val merekKwh: String = "",
+    val nomorKwh: String = "",
+    val kategoriDlpd: String = "",
+    val subDlpd: String = "",
+    val tanggalTerakhirDiperiksa: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val mapsUrl: String = "",
+    val housePhotoUrl: String = "",
+    val notes: String = "",
+    val extraFields: Map<String, String> = emptyMap(),
+    val isGeocoded: Boolean = false
+) {
+    val effectiveDlpdCategory: String
+        get() = kategoriDlpd.ifBlank { category }.ifBlank { "Normal" }
+
+    val formattedDaya: String
+        get() {
+            val trimmed = daya.trim()
+            if (trimmed.isBlank()) return ""
+            return if (trimmed.all { it.isDigit() || it == '.' || it == ',' }) {
+                "$trimmed VA"
+            } else {
+                trimmed
+            }
+        }
+
+    val tarifDayaSummary: String
+        get() = listOf(tarif.trim(), formattedDaya)
+            .filter { it.isNotBlank() }
+            .joinToString(" / ")
+
+    val garduTiangSummary: String
+        get() = listOfNotNull(
+            gardu.trim().takeIf { it.isNotBlank() }?.let { "Gardu: $it" },
+            tiang.trim().takeIf { it.isNotBlank() }?.let { "Tiang: $it" }
+        ).joinToString(" • ")
+
+    val hasValidCoordinates: Boolean
+        get() = latitude != null && longitude != null &&
+            latitude in -90.0..90.0 && longitude in -180.0..180.0 &&
+            !(latitude == 0.0 && longitude == 0.0)
+
+    val geotagString: String
+        get() = if (hasValidCoordinates) {
+            String.format(Locale.US, "%.6f, %.6f", latitude, longitude)
+        } else {
+            ""
+        }
+
+    val geotagDmsString: String
+        get() {
+            if (!hasValidCoordinates) return ""
+            return "${toDms(latitude!!, true)}  ${toDms(longitude!!, false)}"
+        }
+
+    private fun toDms(value: Double, isLat: Boolean): String {
+        val dir = if (isLat) {
+            if (value >= 0) "N" else "S"
+        } else {
+            if (value >= 0) "E" else "W"
+        }
+        val absVal = abs(value)
+        val deg = absVal.toInt()
+        val minFloat = (absVal - deg) * 60.0
+        val min = minFloat.toInt()
+        val sec = (minFloat - min) * 60.0
+        return String.format(Locale.US, "%d°%02d'%04.1f\"%s", deg, min, sec, dir)
+    }
+}
+
+@Serializable
+data class SheetDiagnostics(
+    val detectedHeaders: List<String> = emptyList(),
+    val totalRows: Int = 0,
+    val mappedLocationsCount: Int = 0,
+    val geocodedCount: Int = 0
+)
+
+@Serializable
+enum class ConnectionMode {
+    NONE,
+    LOCAL_ADMIN_SHEET,
+    PUBLIC_SHEET,
+    APPS_SCRIPT
+}
+
+@Serializable
+data class SheetConfig(
+    val rawInput: String = "",
+    val mode: ConnectionMode = ConnectionMode.NONE,
+    val spreadsheetId: String = "",
+    val gid: String = "0",
+    val publishedCsvUrl: String = "",
+    val appsScriptUrl: String = "",
+    val lastSyncEpochMs: Long = 0L,
+    val diagnostics: SheetDiagnostics? = null
+) {
+    val isConnected: Boolean
+        get() = mode != ConnectionMode.NONE
+
+    val isWriteEnabled: Boolean
+        get() = mode == ConnectionMode.APPS_SCRIPT && appsScriptUrl.isNotBlank()
+
+    val isAdminEditable: Boolean
+        get() = mode == ConnectionMode.LOCAL_ADMIN_SHEET || isWriteEnabled
+}
+
+enum class CustomerSortOption(val label: String) {
+    NAME_ASC("Nama A–Z"),
+    IDPEL_ASC("ID Pelanggan"),
+    NEAREST("Terdekat"),
+    CATEGORY("Kategori DLPD")
+}

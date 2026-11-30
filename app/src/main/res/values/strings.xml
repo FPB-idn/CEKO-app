@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">CEKO - Cek TO</string>
+    <string name="app_subtitle">Peta dan database TO P2TL ULP CICURUG</string>
+    <string name="nav_map">Peta</string>
+    <string name="nav_customers">Data TO</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_database">Database</string>
+    <string name="app_footer_credit">app made by FPB</string>
+    <string name="search_customers_hint">Cari nama, alamat, nomor HP…</string>
+    <string name="category_all">Semua</string>
+    <string name="sync_now">Sinkronkan</string>
+    <string name="my_location">Lokasi Saya</string>
+    <string name="fit_all_pins">Lihat Semua Pin</string>
+    <string name="navigate_maps">Navigasi</string>
+    <string name="view_on_map">Lihat di Peta</string>
+    <string name="call_customer">Telepon</string>
+    <string name="whatsapp_customer">WhatsApp</string>
+    <string name="add_customer">Tambah Pelanggan</string>
+    <string name="edit_customer">Ubah Data</string>
+    <string name="delete_customer">Hapus</string>
+    <string name="empty_sheet_title">Hubungkan Database Google Sheets</string>
+    <string name="empty_sheet_subtitle">Tempel tautan Google Sheet publik atau URL Google Apps Script untuk memetakan lokasi dan informasi pelanggan secara otomatis.</string>
+    <string name="connect_sheet_cta">Hubungkan GSheet Sekarang</string>
+</resources>
