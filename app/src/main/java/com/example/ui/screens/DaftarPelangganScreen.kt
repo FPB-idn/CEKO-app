@@ -154,7 +154,7 @@ fun DaftarPelangganScreen(
                             } else {
                                 Icon(
                                     imageVector = Icons.Rounded.Sync,
-                                    contentDescription = "Sinkronkan ulang dari GSheet",
+                                    contentDescription = "Sinkronkan Database Online & SQL",
                                     tint = MaterialTheme.colorScheme.primary
                                 )
                             }

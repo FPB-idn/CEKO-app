@@ -930,7 +930,7 @@ fun CustomerDetailBottomSheet(
             DetailInfoRow(
                 icon = Icons.Rounded.LocationOn,
                 label = "Alamat",
-                value = customer.address.ifBlank { "Tidak tercantum di Sheet" }
+                value = customer.address.ifBlank { "Belum tercantum di database" }
             )
 
             if (customer.tarifDayaSummary.isNotBlank() || customer.garduTiangSummary.isNotBlank()) {
@@ -1713,7 +1713,7 @@ fun EmptyDatabaseStateCard(
         Column(modifier = Modifier.padding(18.dp)) {
             Image(
                 painter = painterResource(id = R.drawable.img_gsheet_map_hero),
-                contentDescription = "Ilustrasi koneksi peta dan database Google Sheets",
+                contentDescription = "Ilustrasi koneksi peta dan database SQL online",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1738,16 +1738,16 @@ fun EmptyDatabaseStateCard(
                 }
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = if (isAdmin) "Database Pelanggan Tetap Siap" else "Data Pelanggan Masih Kosong",
+                    text = if (isAdmin) "Database Online & SQL P2TL Siap" else "Data Pelanggan Masih Kosong",
                     style = MaterialTheme.typography.titleLarge
                 )
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = if (isAdmin) {
-                    "File database tetap (ceko_pelanggan_database.csv) sudah dibuat otomatis. Isi data TO & geotag atau atur link Google Sheets Admin."
+                    "Database Online & file tetap (${com.example.data.local.CustomerDatabaseFileStore.CUSTOMER_DB_FILE_NAME}) siap digunakan. Tambah data TO, impor .CSV, atau hubungkan server Database SQL Online."
                 } else {
-                    "Database pelanggan tetap aktif, namun Admin belum mengisi atau menyinkronkan data TO. Masuk sebagai Admin untuk mengelola data."
+                    "Database Online aktif, namun Admin belum mengisi atau menyinkronkan data TO P2TL."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1763,7 +1763,7 @@ fun EmptyDatabaseStateCard(
                 ) {
                     Icon(Icons.Rounded.AddLocationAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Kelola Database & Link")
+                    Text("Kelola Database & SQL")
                 }
             } else {
                 OutlinedButton(

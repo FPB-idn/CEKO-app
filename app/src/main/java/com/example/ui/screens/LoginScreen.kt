@@ -29,7 +29,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -37,6 +39,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -162,6 +165,8 @@ fun onGoogleSignInClicked(
 @Composable
 fun LoginScreen(
     onAuthSuccess: () -> Unit,
+    isOnline: Boolean = true,
+    onRetryConnectivity: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -169,10 +174,14 @@ fun LoginScreen(
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     var isLoading by remember { mutableStateOf(false) }
-    var isCheckingSilentAuth by remember { mutableStateOf(true) }
+    var isCheckingSilentAuth by remember { mutableStateOf(isOnline) }
     var authError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(isOnline) {
+        if (!isOnline) {
+            isCheckingSilentAuth = false
+            return@LaunchedEffect
+        }
         attemptAutoSignIn(
             context = context,
             credentialManager = credentialManager,
@@ -255,27 +264,31 @@ fun LoginScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Surface(
                             shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer,
+                            color = if (isOnline) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.errorContainer,
                             modifier = Modifier.size(42.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = Icons.Rounded.CloudDone,
+                                    imageVector = if (isOnline) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                    tint = if (isOnline) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onErrorContainer
                                 )
                             }
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = "Database Online Cloud Firestore",
+                                text = "Database SQL Online & Cloud",
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Masuk dengan akun Google terverifikasi",
+                                text = if (isOnline) "Jaringan aktif • Masuk dengan akun Google"
+                                else "Membutuhkan koneksi jaringan aktif",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (isOnline) MaterialTheme.colorScheme.onSurfaceVariant
+                                else MaterialTheme.colorScheme.error
                             )
                         }
                     }
@@ -291,7 +304,7 @@ fun LoginScreen(
                     )
 
                     Text(
-                        text = "Semua data TO P2TL, tautan Google Sheets, obrolan tim, dan hak akses Admin/Petugas tersinkron langsung secara real-time di Firebase Cloud Firestore.",
+                        text = "Semua data TO P2TL, daftar User & Admin terdaftar, obrolan tim, dan sinkronisasi Database SQL Online berjalan real-time dan membutuhkan koneksi internet aktif.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -314,14 +327,50 @@ fun LoginScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Otentikasi aman menggunakan Google Sign-In. Petugas lapangan yang diundang Admin langsung terhubung ke peta dan data TO.",
+                                text = "Otentikasi aman menggunakan Google Sign-In. Akun User & Admin terdaftar otomatis tercatat dalam Database SQL Online.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
 
-                    if (!authError.isNullOrBlank()) {
+                    if (!isOnline) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudOff,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Tidak ada koneksi internet. Aktifkan Wi-Fi atau data seluler untuk menggunakan aplikasi online CEKO.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onRetryConnectivity,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Periksa Koneksi Ulang")
+                                }
+                            }
+                        }
+                    } else if (!authError.isNullOrBlank()) {
                         Surface(
                             shape = MaterialTheme.shapes.small,
                             color = MaterialTheme.colorScheme.errorContainer,
@@ -368,7 +417,7 @@ fun LoginScreen(
                                 }
                             )
                         },
-                        enabled = !isLoading && !isCheckingSilentAuth,
+                        enabled = isOnline && !isLoading && !isCheckingSilentAuth,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp)

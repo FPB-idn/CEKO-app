@@ -10,17 +10,21 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -30,19 +34,24 @@ import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.People
-import androidx.compose.material.icons.outlined.TableChart
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.People
-import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,10 +69,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +85,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -81,6 +97,8 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.firebase.FirestoreDatabaseRepository
+import com.example.data.firebase.WorkspaceBootstrapResult
 import com.example.model.Customer
 import com.example.ui.components.CustomerDetailBottomSheet
 import com.example.ui.components.CustomerFormDialog
@@ -94,7 +112,14 @@ import com.example.ui.screens.PengaturanSheetScreen
 import com.example.ui.screens.PetaPelangganScreen
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.util.LocationAndIntentHelper
+import com.example.util.NetworkMonitor
 import com.example.util.ToNotificationHelper
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private data class NavItem(
     val route: AppRoute,
@@ -105,8 +130,81 @@ private data class NavItem(
 )
 
 @Composable
-fun PelangganMapApp(
-    viewModel: CustomerViewModel = viewModel()
+fun PelangganMapApp() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val networkMonitor = remember(context) { NetworkMonitor(context) }
+    val rootIsOnline by networkMonitor.isOnline.collectAsStateWithLifecycle()
+
+    DisposableEffect(networkMonitor) {
+        onDispose { networkMonitor.unregister() }
+    }
+
+    var currentUid by remember { mutableStateOf(Firebase.auth.currentUser?.uid) }
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            currentUid = auth.currentUser?.uid
+        }
+        Firebase.auth.addAuthStateListener(listener)
+        onDispose {
+            Firebase.auth.removeAuthStateListener(listener)
+        }
+    }
+
+    fun performSignOut() {
+        scope.launch {
+            withContext(NonCancellable) {
+                runCatching {
+                    credentialManager.clearCredentialState(ClearCredentialStateRequest())
+                }
+                Firebase.auth.signOut()
+            }
+            currentUid = null
+        }
+    }
+
+    val activeUid = currentUid
+    if (activeUid.isNullOrBlank()) {
+        LoginScreen(
+            isOnline = rootIsOnline,
+            onRetryConnectivity = { networkMonitor.checkConnectivityNow() },
+            onAuthSuccess = {
+                currentUid = Firebase.auth.currentUser?.uid
+            }
+        )
+        return
+    }
+
+    key(activeUid) {
+        val application = context.applicationContext as android.app.Application
+        val firestoreRepo = remember(application) { FirestoreDatabaseRepository(application) }
+        val viewModel: CustomerViewModel = viewModel(
+            key = "ceko_vm_$activeUid",
+            factory = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return CustomerViewModel(
+                        application = application,
+                        firestoreRepo = firestoreRepo,
+                        authenticatedUid = activeUid
+                    ) as T
+                }
+            }
+        )
+
+        AuthenticatedPelangganShell(
+            viewModel = viewModel,
+            onLogout = ::performSignOut
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AuthenticatedPelangganShell(
+    viewModel: CustomerViewModel,
+    onLogout: () -> Unit
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -118,30 +216,71 @@ fun PelangganMapApp(
         viewModel.clearSnackbar()
     }
 
-    if (!uiState.isAuthInitialized) {
+    // Strict online enforcement blocker whenever network connectivity is lost
+    if (!uiState.isNetworkOnline) {
+        OfflineNetworkBlockerScreen(
+            onRetry = { viewModel.recheckNetworkConnection() },
+            onLogout = onLogout
+        )
+        return
+    }
+
+    if (!uiState.isAuthInitialized || uiState.isAuthLoading) {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
         ) {
-            CircularProgressIndicator()
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CircularProgressIndicator()
+                Text(
+                    text = "Menghubungkan ke Database Online & SQL…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
+        return
+    }
+
+    val pending = uiState.pendingWorkspaceApproval
+    if (pending != null) {
+        PendingWorkspaceApprovalScreen(
+            pending = pending,
+            authError = uiState.authError,
+            onRefreshInviteCheck = viewModel::refreshWorkspaceBootstrap,
+            onCreatePersonalWorkspace = viewModel::createPersonalWorkspace,
+            onSignOut = onLogout
+        )
         return
     }
 
     val currentUser = uiState.currentUser
     if (currentUser == null) {
-        Scaffold(
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            contentWindowInsets = WindowInsets(0, 0, 0, 0)
-        ) { innerPadding ->
-            LoginScreen(
-                uiState = uiState,
-                onLogin = viewModel::login,
-                onRegisterFirstAdmin = viewModel::registerFirstAdmin,
-                onConnectServerFromLogin = viewModel::connectServerFromLogin,
-                onClearAuthError = viewModel::clearAuthError,
-                modifier = Modifier.padding(innerPadding)
-            )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = uiState.authError ?: "Sesi Database Online belum siap.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center
+                )
+                Button(onClick = viewModel::refreshWorkspaceBootstrap) {
+                    Text("Coba Lagi")
+                }
+                OutlinedButton(onClick = onLogout) {
+                    Text("Ganti Akun Google")
+                }
+            }
         }
         return
     }
@@ -210,9 +349,9 @@ fun PelangganMapApp(
                 add(
                     NavItem(
                         route = AppRoute.Database,
-                        label = "Database",
-                        selectedIcon = Icons.Rounded.TableChart,
-                        unselectedIcon = Icons.Outlined.TableChart,
+                        label = "SQL DB",
+                        selectedIcon = Icons.Rounded.Storage,
+                        unselectedIcon = Icons.Outlined.Storage,
                         testTag = "nav_tab_database"
                     )
                 )
@@ -296,6 +435,7 @@ fun PelangganMapApp(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
             ) {
                 if (useNavRail) {
                     NavigationRail(
@@ -365,7 +505,7 @@ fun PelangganMapApp(
                                 showNotificationsDialog = true
                             },
                             onOpenAccountDialog = { showViewerAccountDialog = true },
-                            onLogout = viewModel::logout
+                            onLogout = onLogout
                         )
                     }
 
@@ -396,7 +536,7 @@ fun PelangganMapApp(
                                 showNotificationsDialog = true
                             },
                             onOpenAccountDialog = { showViewerAccountDialog = true },
-                            onLogout = viewModel::logout
+                            onLogout = onLogout
                         )
                     }
 
@@ -421,9 +561,12 @@ fun PelangganMapApp(
                                 onShareDatabaseFile = viewModel::shareCustomerDatabaseFile,
                                 onImportCsv = viewModel::importCsvFromUri,
                                 onExportCsv = viewModel::exportCsvToUri,
-                                onUpdateDatabaseLinks = { sheetUrl, scriptUrl, syncNow, onDone ->
-                                    viewModel.updateDatabaseLinks(sheetUrl, scriptUrl, syncNow, onDone)
+                                onExportSqlDump = viewModel::exportSqlDumpToUri,
+                                onUpdateSqlConfig = { url, token, syncNow, onDone ->
+                                    viewModel.updateSqlConfigAndSync(url, token, syncNow, onDone)
                                 },
+                                onSyncAllToSql = { viewModel.syncAllToOnlineSql() },
+                                onPullFromSql = viewModel::pullCustomersFromOnlineSql,
                                 onRefreshSync = viewModel::refreshSync
                             )
                         }
@@ -432,22 +575,20 @@ fun PelangganMapApp(
                             AdminMenuScreen(
                                 uiState = uiState,
                                 onUpdateOwnProfilePhoto = viewModel::updateOwnProfilePhoto,
-                                onCreateUser = viewModel::createUser,
+                                onInviteMember = viewModel::inviteMemberByEmail,
+                                onRevokeInvite = viewModel::revokeInvite,
                                 onUpdateUser = viewModel::updateUserByAdmin,
                                 onToggleUserActive = viewModel::toggleUserActive,
-                                onResetUserPassword = viewModel::resetUserPassword,
                                 onDeleteUser = viewModel::deleteUser,
-                                onSyncUsersToSheet = viewModel::syncUsersWithSheet,
+                                onSyncAllToSql = { viewModel.syncAllToOnlineSql() },
+                                onPullFromSql = viewModel::pullCustomersFromOnlineSql,
+                                onExportSqlDump = viewModel::exportSqlDumpToUri,
                                 onExportAccountDb = viewModel::exportAccountDatabaseToUri,
-                                onImportAccountDb = viewModel::importAccountDatabaseFromUri,
-                                onConnectAccountSheet = viewModel::connectAccountDatabaseSheet,
-                                onChangeOwnPassword = viewModel::changeOwnPassword,
-                                onUpdateDatabaseLinks = { sheetUrl, scriptUrl, syncNow, onDone ->
-                                    viewModel.updateDatabaseLinks(sheetUrl, scriptUrl, syncNow, onDone)
+                                onUpdateSqlConfig = { url, token, syncNow, onDone ->
+                                    viewModel.updateSqlConfigAndSync(url, token, syncNow, onDone)
                                 },
                                 onShareDatabaseFile = viewModel::shareCustomerDatabaseFile,
-                                onRefreshSyncSheet = viewModel::refreshSync,
-                                onPushAllToSheet = viewModel::pushAllCustomersToSheet,
+                                onRefreshSync = viewModel::refreshSync,
                                 onAddCustomer = {
                                     editingCustomer = null
                                     showFormDialog = true
@@ -459,7 +600,7 @@ fun PelangganMapApp(
                                 onQuickMarkInspectedToday = viewModel::quickMarkInspectedToday,
                                 onDeleteCustomer = { customer -> viewModel.deleteCustomer(customer) },
                                 onOpenFullDatabaseSetup = { navigateTopLevel(AppRoute.Database) },
-                                onLogout = viewModel::logout
+                                onLogout = onLogout
                             )
                         }
                     }
@@ -525,7 +666,7 @@ fun PelangganMapApp(
                 Button(
                     onClick = {
                         showViewerAccountDialog = false
-                        viewModel.logout()
+                        onLogout()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.testTag("viewer_logout_confirm_button")
@@ -612,7 +753,7 @@ fun PelangganMapApp(
                             modifier = Modifier.size(36.dp)
                         )
                         Text(
-                            text = "Belum ada penambahan TO baru dari GSheet.",
+                            text = "Belum ada penambahan TO baru di Database Online.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -695,6 +836,149 @@ fun PelangganMapApp(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun OfflineNetworkBlockerScreen(
+    onRetry: () -> Unit,
+    onLogout: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Card(
+            shape = MaterialTheme.shapes.extraLarge,
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+            modifier = Modifier.widthIn(max = 460.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CloudOff,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(44.dp)
+                )
+                Text(
+                    text = "Membutuhkan Koneksi Jaringan",
+                    style = MaterialTheme.typography.titleLarge,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "CEKO - Cek TO adalah aplikasi online penuh. Hubungkan perangkat ke Wi-Fi atau data seluler untuk mengakses peta, chat, serta Database Online & SQL.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                Button(
+                    onClick = onRetry,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("offline_retry_button")
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Periksa Koneksi Ulang")
+                }
+                OutlinedButton(
+                    onClick = onLogout,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                ) {
+                    Text("Keluar Akun")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PendingWorkspaceApprovalScreen(
+    pending: WorkspaceBootstrapResult.PendingAccess,
+    authError: String?,
+    onRefreshInviteCheck: () -> Unit,
+    onCreatePersonalWorkspace: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(20.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Card(
+            shape = MaterialTheme.shapes.extraLarge,
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.widthIn(max = 480.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.HourglassTop,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(44.dp)
+                )
+                Text(
+                    text = "Menunggu Otorisasi Admin",
+                    style = MaterialTheme.typography.titleLarge,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "Akun Google Anda (${pending.email}) belum terdaftar di tim ULP CICURUG. Minta Admin mengundang email Anda melalui menu Admin → User & Admin, lalu tekan 'Cek Undangan'.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                if (!authError.isNullOrBlank()) {
+                    Text(
+                        text = authError,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                }
+                Button(
+                    onClick = onRefreshInviteCheck,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("pending_check_invite_button")
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Cek Undangan Admin")
+                }
+                OutlinedButton(
+                    onClick = onCreatePersonalWorkspace,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("pending_create_personal_ws_button")
+                ) {
+                    Text("Buat Workspace Database Mandiri")
+                }
+                TextButton(onClick = onSignOut) {
+                    Text("Ganti Akun Google")
+                }
+            }
+        }
     }
 }
 

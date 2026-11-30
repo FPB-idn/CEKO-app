@@ -9,13 +9,14 @@ import com.example.data.firebase.FirestoreWorkspace
 import com.example.data.firebase.FirestoreWorkspaceInvite
 import com.example.data.firebase.WorkspaceBootstrapResult
 import com.example.data.gsheet.CsvParser
-import com.example.data.gsheet.GoogleSheetUrlParser
 import com.example.data.gsheet.GoogleSheetsRepository
-import com.example.data.local.AccountDatabaseConfig
 import com.example.data.local.AccountDatabaseFileStore
 import com.example.data.local.ChatCommunityStore
 import com.example.data.local.CustomerDatabaseFileStore
+import com.example.data.local.OnlineSqlConfig
 import com.example.data.local.SheetPreferencesStore
+import com.example.data.local.SqlDatabasePreferencesStore
+import com.example.data.sql.OnlineSqlRepository
 import com.example.model.ChatCommunityState
 import com.example.model.ChatMessage
 import com.example.model.ConnectionMode
@@ -28,6 +29,7 @@ import com.example.model.UserAccount
 import com.example.model.UserRole
 import com.example.util.ImageStorageHelper
 import com.example.util.LocationAndIntentHelper
+import com.example.util.NetworkMonitor
 import com.example.util.ToNotificationHelper
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -42,7 +44,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -64,6 +65,7 @@ sealed interface SyncUiState {
 }
 
 data class CustomerUiState(
+    val isNetworkOnline: Boolean = true,
     val isAuthInitialized: Boolean = false,
     val pendingWorkspaceApproval: WorkspaceBootstrapResult.PendingAccess? = null,
     val activeWorkspaceId: String = "",
@@ -72,8 +74,7 @@ data class CustomerUiState(
     val users: List<UserAccount> = emptyList(),
     val pendingInvites: List<FirestoreWorkspaceInvite> = emptyList(),
     val onlineUserIds: Set<String> = emptySet(),
-    val accountDbConfig: AccountDatabaseConfig = AccountDatabaseConfig(),
-    val accountDbFileName: String = AccountDatabaseFileStore.ACCOUNT_DB_FILE_NAME,
+    val sqlConfig: OnlineSqlConfig = OnlineSqlConfig(),
     val customerDbFileName: String = CustomerDatabaseFileStore.CUSTOMER_DB_FILE_NAME,
     val chatMessages: List<ChatMessage> = emptyList(),
     val chatConfig: ChatCommunityState = ChatCommunityState(),
@@ -133,6 +134,13 @@ private data class FirestoreWorkspaceBundle(
     val invites: List<FirestoreWorkspaceInvite> = emptyList()
 )
 
+private data class CombinedAuxInputs(
+    val filters: FilterCriteria,
+    val transient: TransientUiState,
+    val isNetworkOnline: Boolean,
+    val sqlConfig: OnlineSqlConfig
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class CustomerViewModel(
     application: Application,
@@ -140,9 +148,10 @@ class CustomerViewModel(
     private val authenticatedUid: String
 ) : AndroidViewModel(application) {
 
-    private val gsheetRepo = GoogleSheetsRepository(application.applicationContext)
+    private val networkMonitor = NetworkMonitor(application.applicationContext)
+    private val sqlRepo = OnlineSqlRepository()
+    private val sqlPrefsStore = SqlDatabasePreferencesStore(application.applicationContext)
     private val store = SheetPreferencesStore(application.applicationContext)
-    private val accountDbStore = AccountDatabaseFileStore(application.applicationContext)
     private val customerDbFileStore = CustomerDatabaseFileStore(application.applicationContext)
     private val chatStore = ChatCommunityStore(application.applicationContext)
 
@@ -162,6 +171,7 @@ class CustomerViewModel(
     private var lastObservedCustomerIds: Set<String> = emptySet()
     private var hasObservedFirstCustomerSnapshot = false
     private var lastNotifiedRemoteBatchAtMs: Long = 0L
+    private var hasSyncedSqlOnSessionStart = false
 
     private fun <T> Flow<T>.unwrapFirestoreErrors(fallback: T): Flow<T> = catch { error ->
         val firestoreError = generateSequence(error) { it.cause }
@@ -169,7 +179,7 @@ class CustomerViewModel(
             .firstOrNull()
         if (firestoreError == null && error is CancellationException) throw error
         val rootError = firestoreError ?: error
-        val msg = rootError.localizedMessage ?: rootError.message ?: "Gagal membaca data Cloud Firestore."
+        val msg = rootError.localizedMessage ?: rootError.message ?: "Gagal membaca data Database Online."
         transientState.update { it.copy(syncState = SyncUiState.Error(msg)) }
         emit(fallback)
     }
@@ -208,20 +218,29 @@ class CustomerViewModel(
             handleWorkspaceBundleEffects(bundle)
         }
 
-    private val uiInputsFlow = combine(
+    private val uiInputsFlow: Flow<CombinedAuxInputs> = combine(
         filterCriteria,
-        transientState
-    ) { filters, transient ->
-        filters to transient
+        transientState,
+        networkMonitor.isOnline,
+        sqlPrefsStore.sqlConfigFlow
+    ) { filters, transient, online, sqlCfg ->
+        CombinedAuxInputs(
+            filters = filters,
+            transient = transient,
+            isNetworkOnline = online,
+            sqlConfig = sqlCfg
+        )
     }
 
     val uiState: StateFlow<CustomerUiState> = combine(
         bootstrapState,
         workspaceBundleFlow,
         chatStore.notificationsFlow,
-        store.sheetConfigFlow,
         uiInputsFlow
-    ) { ready, bundle, notifications, localConfig, (filters, transient) ->
+    ) { ready, bundle, notifications, aux ->
+        val filters = aux.filters
+        val transient = aux.transient
+        val sqlCfg = aux.sqlConfig
         val ws = bundle.workspace
         val members = bundle.members
         val fbUser = Firebase.auth.currentUser
@@ -249,8 +268,23 @@ class CustomerViewModel(
             .map { it.id }
             .toSet()
 
-        val resolvedConfig = mergeWorkspaceIntoSheetConfig(localConfig, ws, bundle.customers)
         val customers = bundle.customers
+        val resolvedConfig = SheetConfig(
+            rawInput = sqlCfg.endpointUrl,
+            mode = ConnectionMode.APPS_SCRIPT,
+            appsScriptUrl = sqlCfg.endpointUrl,
+            databaseSheetUrl = sqlCfg.endpointUrl,
+            isFixedDatabaseLocked = true,
+            lastSyncEpochMs = maxOf(
+                sqlCfg.lastSyncEpochMs,
+                ws?.updatedAt?.toDate()?.time ?: 0L
+            ),
+            diagnostics = SheetDiagnostics(
+                detectedHeaders = CsvParser.CANONICAL_HEADERS,
+                totalRows = customers.size,
+                mappedLocationsCount = customers.count { it.hasValidCoordinates }
+            )
+        )
 
         val categories = buildList {
             add("Semua")
@@ -316,6 +350,7 @@ class CustomerViewModel(
         }
 
         CustomerUiState(
+            isNetworkOnline = aux.isNetworkOnline,
             isAuthInitialized = transient.isAuthInitialized,
             pendingWorkspaceApproval = transient.pendingWorkspaceApproval,
             activeWorkspaceId = ready?.workspaceId.orEmpty(),
@@ -324,8 +359,7 @@ class CustomerViewModel(
             users = members,
             pendingInvites = bundle.invites,
             onlineUserIds = onlineIds,
-            accountDbConfig = accountDbStore.accountConfigFlow.value,
-            accountDbFileName = AccountDatabaseFileStore.ACCOUNT_DB_FILE_NAME,
+            sqlConfig = sqlCfg,
             customerDbFileName = CustomerDatabaseFileStore.CUSTOMER_DB_FILE_NAME,
             chatMessages = bundle.chatMessages,
             chatConfig = ws?.toChatCommunityState() ?: ChatCommunityState(),
@@ -349,17 +383,40 @@ class CustomerViewModel(
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = CustomerUiState()
+        initialValue = CustomerUiState(isNetworkOnline = networkMonitor.checkConnectivityNow())
     )
 
     init {
         ToNotificationHelper.ensureChannel(application.applicationContext)
         refreshWorkspaceBootstrap()
-        startPresenceAndSheetSyncLoop()
+        startPresenceLoop()
+    }
+
+    override fun onCleared() {
+        networkMonitor.unregister()
+        super.onCleared()
+    }
+
+    fun recheckNetworkConnection(): Boolean {
+        val online = networkMonitor.checkConnectivityNow()
+        if (online && bootstrapState.value == null && !transientState.value.isAuthLoading) {
+            refreshWorkspaceBootstrap()
+        }
+        return online
     }
 
     fun refreshWorkspaceBootstrap() {
         viewModelScope.launch {
+            if (!networkMonitor.checkConnectivityNow()) {
+                transientState.update {
+                    it.copy(
+                        isAuthInitialized = true,
+                        isAuthLoading = false,
+                        authError = "Membutuhkan koneksi internet aktif untuk mengakses Database Online CEKO."
+                    )
+                }
+                return@launch
+            }
             transientState.update { it.copy(isAuthLoading = true, authError = null) }
             customerDbFileStore.ensureDatabaseFileExistsSync()
 
@@ -396,7 +453,7 @@ class CustomerViewModel(
                         it.copy(
                             isAuthInitialized = true,
                             isAuthLoading = false,
-                            authError = err.localizedMessage ?: "Gagal menyiapkan sesi Cloud Firestore."
+                            authError = err.localizedMessage ?: "Gagal menyiapkan sesi Database Online."
                         )
                     }
                 }
@@ -405,6 +462,7 @@ class CustomerViewModel(
     }
 
     fun createPersonalWorkspace() {
+        if (!requireOnline()) return
         viewModelScope.launch {
             transientState.update { it.copy(isAuthLoading = true, authError = null) }
             firestoreRepo.createPersonalWorkspace().fold(
@@ -415,7 +473,7 @@ class CustomerViewModel(
                             isAuthInitialized = true,
                             isAuthLoading = false,
                             pendingWorkspaceApproval = null,
-                            snackbarMessage = "Workspace Cloud Firestore pribadi Anda siap digunakan."
+                            snackbarMessage = "Workspace Database Online pribadi Anda siap digunakan."
                         )
                     }
                 },
@@ -423,7 +481,7 @@ class CustomerViewModel(
                     transientState.update {
                         it.copy(
                             isAuthLoading = false,
-                            authError = err.localizedMessage ?: "Gagal membuat workspace Firestore."
+                            authError = err.localizedMessage ?: "Gagal membuat workspace Database Online."
                         )
                     }
                 }
@@ -436,7 +494,7 @@ class CustomerViewModel(
         val ws = bundle.workspace ?: return
         val wsId = ws.id
 
-        // 1. Seed Firestore once from fixed bundled/cached CSV if Firestore is empty and user is Admin
+        // 1. Seed online DB once from bundled customer dataset if online DB is empty and caller is Admin
         if (!hasCompletedInitialCustomerSeedCheck && bundle.customers.isEmpty() && ready.role == UserRole.ADMIN) {
             hasCompletedInitialCustomerSeedCheck = true
             val cached = store.cachedCustomersFlow.first()
@@ -453,17 +511,29 @@ class CustomerViewModel(
             hasCompletedInitialCustomerSeedCheck = true
         }
 
-        // 2. Keep local fixed CSV file (`ceko_pelanggan_database.csv`) synced with live Firestore customers
+        // 2. Keep local fixed export CSV file (`ceko_pelanggan_database.csv`) updated for Admin sharing
         if (bundle.customers.isNotEmpty()) {
             customerDbFileStore.saveCustomersToFile(bundle.customers)
-            val localConfig = store.sheetConfigFlow.first()
-            store.saveSyncSnapshot(
-                mergeWorkspaceIntoSheetConfig(localConfig, ws, bundle.customers),
-                bundle.customers
-            )
         }
 
-        // 3. If Admin detects new workspace members not yet propagated to subcollections, propagate cleanly
+        // 3. Auto-sync Admin, Registered Users, and Customers into Online SQL endpoint if configured
+        val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+        if (!hasSyncedSqlOnSessionStart && ready.role == UserRole.ADMIN && sqlCfg.isConfigured &&
+            bundle.members.isNotEmpty() && networkMonitor.checkConnectivityNow()
+        ) {
+            hasSyncedSqlOnSessionStart = true
+            val sqlUsers = firestoreRepo.fetchRegisteredSqlUsers(wsId, bundle.members)
+            sqlRepo.syncAllEntities(sqlCfg, wsId, sqlUsers, bundle.customers).onSuccess { counts ->
+                sqlPrefsStore.saveSyncStats(
+                    adminsCount = counts.adminsCount,
+                    usersCount = counts.usersCount,
+                    customersCount = counts.customersCount,
+                    statusMessage = "Tersinkron otomatis (${counts.adminsCount} admin, ${counts.usersCount} user, ${counts.customersCount} TO)"
+                )
+            }
+        }
+
+        // 4. Propagate workspace memberUids across subcollections when new members join
         val currentMemberSet = ws.memberUids.toSet()
         if (ready.role == UserRole.ADMIN &&
             currentMemberSet != lastSyncedMemberSet &&
@@ -475,7 +545,7 @@ class CustomerViewModel(
             lastSyncedMemberSet = currentMemberSet
         }
 
-        // 4. Detect real-time TO additions pushed to Firestore by Admin/GSheet
+        // 5. Real-time TO addition notifications from Online Database
         val incomingKeys = bundle.customers.map {
             it.idPelanggan.ifBlank { it.id }.trim().lowercase()
         }.filter { it.isNotBlank() }.toSet()
@@ -492,13 +562,13 @@ class CustomerViewModel(
                     newlyAddedKeys.contains(key)
                 }
                 if (addedCustomers.isNotEmpty()) {
-                    recordAndNotifyNewTo(addedCustomers, "Cloud Firestore")
+                    recordAndNotifyNewTo(addedCustomers, "Database Online")
                 }
             } else if (ws.lastCustomerAddedAtMs > lastNotifiedRemoteBatchAtMs && ws.lastCustomerAddedSummary.isNotBlank()) {
                 lastNotifiedRemoteBatchAtMs = ws.lastCustomerAddedAtMs
                 val event = ToNotificationEvent(
                     id = "notif-${ws.lastCustomerAddedAtMs}",
-                    title = "Update Data TO di Cloud",
+                    title = "Update Data TO di Database Online",
                     message = ws.lastCustomerAddedSummary,
                     addedCount = 1,
                     timestampMs = ws.lastCustomerAddedAtMs,
@@ -510,46 +580,204 @@ class CustomerViewModel(
         }
     }
 
-    private fun mergeWorkspaceIntoSheetConfig(
-        localConfig: SheetConfig,
-        ws: FirestoreWorkspace?,
-        customers: List<Customer>
-    ): SheetConfig {
-        if (ws == null) return localConfig
-        val parsed = when {
-            ws.appsScriptUrl.isNotBlank() -> GoogleSheetUrlParser.parseInput(ws.appsScriptUrl).getOrNull()
-            ws.sheetUrl.isNotBlank() -> GoogleSheetUrlParser.parseInput(ws.sheetUrl).getOrNull()
-            else -> null
-        }
-        val effectiveSheetParsed = if (ws.sheetUrl.isNotBlank()) {
-            GoogleSheetUrlParser.parseInput(ws.sheetUrl).getOrNull()
-        } else null
+    // --- Online SQL Database Configuration & Synchronization ---
 
-        val mode = when {
-            ws.appsScriptUrl.isNotBlank() -> ConnectionMode.APPS_SCRIPT
-            ws.sheetUrl.isNotBlank() -> ConnectionMode.PUBLIC_SHEET
-            else -> ws.resolvedConnectionMode()
+    fun updateSqlConfigAndSync(
+        endpointUrl: String,
+        authToken: String,
+        syncNow: Boolean,
+        onDone: () -> Unit = {}
+    ) {
+        if (!requireAdmin() || !requireOnline()) return
+        val cleanUrl = endpointUrl.trim()
+        val cleanToken = authToken.trim()
+
+        if (cleanUrl.isNotBlank()) {
+            val urlValidation = runCatching { sqlRepo.normalizePipelineUrl(cleanUrl) }
+            if (urlValidation.isFailure) {
+                val msg = urlValidation.exceptionOrNull()?.message ?: "URL SQL Online tidak valid."
+                transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
+                return
+            }
         }
 
-        return SheetConfig(
-            rawInput = ws.appsScriptUrl.ifBlank { ws.sheetUrl },
-            mode = mode,
-            spreadsheetId = effectiveSheetParsed?.spreadsheetId ?: localConfig.spreadsheetId,
-            gid = effectiveSheetParsed?.gid ?: localConfig.gid,
-            publishedCsvUrl = effectiveSheetParsed?.publishedCsvUrl ?: localConfig.publishedCsvUrl,
-            appsScriptUrl = ws.appsScriptUrl,
-            databaseSheetUrl = ws.sheetUrl.ifBlank { effectiveSheetParsed?.displayDatabaseLink.orEmpty() },
-            isFixedDatabaseLocked = true,
-            lastSyncEpochMs = ws.updatedAt?.toDate()?.time ?: localConfig.lastSyncEpochMs,
-            diagnostics = SheetDiagnostics(
-                detectedHeaders = CsvParser.CANONICAL_HEADERS,
-                totalRows = customers.size,
-                mappedLocationsCount = customers.count { it.hasValidCoordinates }
-            )
+        viewModelScope.launch {
+            sqlPrefsStore.saveCredentials(cleanUrl, cleanToken)
+            if (!syncNow) {
+                transientState.update {
+                    it.copy(
+                        syncState = SyncUiState.Success("Konfigurasi endpoint SQL Online disimpan."),
+                        snackbarMessage = "Konfigurasi SQL Online disimpan."
+                    )
+                }
+                onDone()
+                return@launch
+            }
+            if (cleanUrl.isBlank() || cleanToken.isBlank()) {
+                val msg = "Isi URL Database SQL Online dan Auth Token terlebih dahulu."
+                transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
+                return@launch
+            }
+            syncAllToOnlineSqlInternal(onDone)
+        }
+    }
+
+    fun syncAllToOnlineSql(onDone: () -> Unit = {}) {
+        if (!requireAdmin() || !requireOnline()) return
+        viewModelScope.launch {
+            syncAllToOnlineSqlInternal(onDone)
+        }
+    }
+
+    private suspend fun syncAllToOnlineSqlInternal(onDone: () -> Unit = {}) {
+        val ready = bootstrapState.value ?: return
+        val cfg = sqlPrefsStore.sqlConfigFlow.first()
+        if (!cfg.isConfigured) {
+            val msg = "Masukkan URL & Auth Token Database SQL Online terlebih dahulu."
+            transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
+            return
+        }
+
+        transientState.update { it.copy(syncState = SyncUiState.Loading) }
+        val members = uiState.value.users
+        val customers = uiState.value.allCustomers
+        val sqlUsers = firestoreRepo.fetchRegisteredSqlUsers(ready.workspaceId, members)
+
+        sqlRepo.syncAllEntities(cfg, ready.workspaceId, sqlUsers, customers).fold(
+            onSuccess = { counts ->
+                val statusMsg =
+                    "SQL Online tersinkron: ${counts.adminsCount} admin, ${counts.usersCount} user, ${counts.customersCount} TO."
+                sqlPrefsStore.saveSyncStats(
+                    adminsCount = counts.adminsCount,
+                    usersCount = counts.usersCount,
+                    customersCount = counts.customersCount,
+                    statusMessage = statusMsg
+                )
+                transientState.update {
+                    it.copy(
+                        syncState = SyncUiState.Success(statusMsg),
+                        snackbarMessage = statusMsg
+                    )
+                }
+                onDone()
+            },
+            onFailure = { err ->
+                val msg = err.localizedMessage ?: "Gagal terhubung ke Database SQL Online."
+                sqlPrefsStore.saveSyncStats(
+                    adminsCount = cfg.sqlAdminsCount,
+                    usersCount = cfg.sqlUsersCount,
+                    customersCount = cfg.sqlCustomersCount,
+                    statusMessage = "Error: $msg"
+                )
+                transientState.update {
+                    it.copy(
+                        syncState = SyncUiState.Error(msg),
+                        snackbarMessage = msg
+                    )
+                }
+            }
         )
     }
 
-    // --- Admin User / Google Team Management ---
+    fun pullCustomersFromOnlineSql() {
+        if (!requireAdmin() || !requireOnline()) return
+        val ready = bootstrapState.value ?: return
+        viewModelScope.launch {
+            val cfg = sqlPrefsStore.sqlConfigFlow.first()
+            if (!cfg.isConfigured) {
+                showSnackbar("Atur URL & Token SQL Online terlebih dahulu untuk menarik tabel customers.")
+                return@launch
+            }
+            transientState.update { it.copy(syncState = SyncUiState.Loading) }
+            val previous = uiState.value.allCustomers
+            sqlRepo.fetchCustomersFromSql(cfg).fold(
+                onSuccess = { sqlCustomers ->
+                    if (sqlCustomers.isEmpty()) {
+                        val msg = "Tabel SQL 'customers' masih kosong."
+                        transientState.update { it.copy(syncState = SyncUiState.Idle, snackbarMessage = msg) }
+                        return@launch
+                    }
+                    val memberUids = uiState.value.users.map { it.id }.ifEmpty { listOf(authenticatedUid) }
+                    firestoreRepo.batchUpsertCustomers(
+                        workspaceId = ready.workspaceId,
+                        ownerId = authenticatedUid,
+                        memberUids = memberUids,
+                        customers = sqlCustomers
+                    ).fold(
+                        onSuccess = { count ->
+                            val added = findNewlyAddedCustomers(previous, sqlCustomers)
+                            if (added.isNotEmpty() && previous.isNotEmpty()) {
+                                firestoreRepo.recordNewToAdditionSummary(
+                                    ready.workspaceId,
+                                    "Tarik SQL Online: ${added.size} data TO baru ditambahkan"
+                                )
+                            }
+                            val msg = "Berhasil memuat $count baris data TO dari tabel SQL Online."
+                            transientState.update { it.copy(syncState = SyncUiState.Success(msg), snackbarMessage = msg) }
+                        },
+                        onFailure = { err ->
+                            val msg = err.localizedMessage ?: "Gagal menyimpan data SQL ke Database Online."
+                            transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    val msg = err.localizedMessage ?: "Gagal membaca tabel customers dari SQL Online."
+                    transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
+                }
+            )
+        }
+    }
+
+    fun exportSqlDumpToUri(uri: Uri) {
+        if (!requireAdmin()) return
+        val ready = bootstrapState.value ?: return
+        viewModelScope.launch {
+            val users = firestoreRepo.fetchRegisteredSqlUsers(ready.workspaceId, uiState.value.users)
+            val customers = uiState.value.allCustomers
+            val sqlScript = sqlRepo.buildSqlDumpScript(ready.workspaceId, users, customers)
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    getApplication<Application>().contentResolver
+                        .openOutputStream(uri)?.bufferedWriter()?.use { it.write(sqlScript) }
+                        ?: throw IllegalStateException("Tidak dapat menulis file .sql.")
+                }
+            }
+            res.fold(
+                onSuccess = {
+                    val adminCount = users.count { it.role == UserRole.ADMIN && it.isActive }
+                    showSnackbar("Skrip SQL diekspor ($adminCount admin, ${users.size} user, ${customers.size} TO).")
+                },
+                onFailure = { err ->
+                    showSnackbar(err.message ?: "Gagal mengekspor file .sql.")
+                }
+            )
+        }
+    }
+
+    fun refreshSync() {
+        if (!requireOnline()) return
+        val ready = bootstrapState.value ?: return
+        viewModelScope.launch {
+            transientState.update { it.copy(syncState = SyncUiState.Loading, presenceNowMs = System.currentTimeMillis()) }
+            firestoreRepo.touchPresence(ready.workspaceId)
+
+            val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+            if (uiState.value.isAdmin && sqlCfg.isConfigured) {
+                syncAllToOnlineSqlInternal()
+            } else {
+                val msg = "Data TO, user, dan admin tersinkron real-time dengan Database Online (${uiState.value.allCustomers.size} TO)."
+                transientState.update {
+                    it.copy(
+                        syncState = SyncUiState.Success(msg),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    // --- Admin User & Admin Management (Online DB + SQL Sync) ---
 
     fun inviteMemberByEmail(
         email: String,
@@ -557,7 +785,7 @@ class CustomerViewModel(
         role: UserRole,
         onDone: () -> Unit = {}
     ) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val wsId = bootstrapState.value?.workspaceId ?: return
         val cleanEmail = email.trim().lowercase(Locale.US)
         val cleanName = fullName.trim()
@@ -582,7 +810,7 @@ class CustomerViewModel(
                     transientState.update {
                         it.copy(
                             isSavingMutation = false,
-                            snackbarMessage = "Undangan Google untuk '$cleanEmail' (${role.shortLabel}) disimpan ke Cloud Firestore."
+                            snackbarMessage = "Undangan '$cleanEmail' (${role.shortLabel}) tersimpan di Database Online."
                         )
                     }
                     onDone()
@@ -591,7 +819,7 @@ class CustomerViewModel(
                     transientState.update {
                         it.copy(
                             isSavingMutation = false,
-                            snackbarMessage = err.localizedMessage ?: "Gagal menyimpan undangan ke Cloud Firestore."
+                            snackbarMessage = err.localizedMessage ?: "Gagal menyimpan undangan ke Database Online."
                         )
                     }
                 }
@@ -600,7 +828,7 @@ class CustomerViewModel(
     }
 
     fun revokeInvite(invite: FirestoreWorkspaceInvite) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val wsId = bootstrapState.value?.workspaceId ?: return
         viewModelScope.launch {
             firestoreRepo.revokeInvite(wsId, invite).fold(
@@ -611,33 +839,37 @@ class CustomerViewModel(
     }
 
     fun toggleUserActive(target: UserAccount) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val wsId = bootstrapState.value?.workspaceId ?: return
         if (target.id == authenticatedUid) {
             showSnackbar("Anda tidak dapat menonaktifkan akun sendiri.")
             return
         }
+        val nextActive = !target.isActive
         viewModelScope.launch {
             firestoreRepo.updateMemberByAdmin(
                 workspaceId = wsId,
                 targetUid = target.id,
                 fullName = target.fullName,
                 role = target.role,
-                active = !target.isActive
+                active = nextActive
             ).fold(
                 onSuccess = {
+                    syncMemberRecordToSqlIfConfigured(wsId, target.copy(isActive = nextActive))
                     showSnackbar(
-                        if (!target.isActive) "${target.fullName} diaktifkan." else "${target.fullName} dinonaktifkan."
+                        if (nextActive) "${target.fullName} diaktifkan di Database Online."
+                        else "${target.fullName} dinonaktifkan di Database Online."
                     )
                 },
                 onFailure = { err ->
-                    showSnackbar(err.localizedMessage ?: "Gagal memperbarui status user di Cloud Firestore.")
+                    showSnackbar(err.localizedMessage ?: "Gagal memperbarui status user di Database Online.")
                 }
             )
         }
     }
 
     fun updateOwnProfilePhoto(imageUri: Uri) {
+        if (!requireOnline()) return
         val wsId = bootstrapState.value?.workspaceId ?: return
         viewModelScope.launch {
             val saved = ImageStorageHelper.savePickedImage(
@@ -650,7 +882,14 @@ class CustomerViewModel(
             saved.fold(
                 onSuccess = { res ->
                     firestoreRepo.updateOwnProfilePhoto(wsId, res.internalPath).fold(
-                        onSuccess = { showSnackbar("Foto profil Anda berhasil diperbarui.") },
+                        onSuccess = {
+                            uiState.value.currentUser?.let { me ->
+                                viewModelScope.launch {
+                                    syncMemberRecordToSqlIfConfigured(wsId, me.copy(profilePhotoUri = res.internalPath))
+                                }
+                            }
+                            showSnackbar("Foto profil Anda berhasil diperbarui online.")
+                        },
                         onFailure = { err -> showSnackbar(err.localizedMessage ?: "Gagal menyinkronkan foto profil.") }
                     )
                 },
@@ -668,7 +907,7 @@ class CustomerViewModel(
         newPhotoUri: Uri?,
         onDone: () -> Unit = {}
     ) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val wsId = bootstrapState.value?.workspaceId ?: return
         val cleanName = fullName.trim()
         if (cleanName.isBlank()) {
@@ -704,7 +943,13 @@ class CustomerViewModel(
                 photoUrl = resolvedPhoto
             ).fold(
                 onSuccess = {
-                    showSnackbar("Data user '$cleanName' diperbarui di Cloud Firestore.")
+                    val updated = target.copy(
+                        fullName = cleanName,
+                        role = role,
+                        profilePhotoUri = resolvedPhoto ?: target.profilePhotoUri
+                    )
+                    syncMemberRecordToSqlIfConfigured(wsId, updated)
+                    showSnackbar("Data user '$cleanName' (${role.shortLabel}) diperbarui di Database Online & SQL.")
                     onDone()
                 },
                 onFailure = { err ->
@@ -715,7 +960,7 @@ class CustomerViewModel(
     }
 
     fun deleteUser(target: UserAccount) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val wsId = bootstrapState.value?.workspaceId ?: return
         if (target.id == authenticatedUid) {
             showSnackbar("Anda tidak dapat menghapus akun yang sedang login.")
@@ -729,9 +974,24 @@ class CustomerViewModel(
         }
         viewModelScope.launch {
             firestoreRepo.removeMemberByAdmin(wsId, target.id).fold(
-                onSuccess = { showSnackbar("User '${target.fullName}' dihapus dari workspace.") },
+                onSuccess = {
+                    val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+                    if (sqlCfg.isConfigured) {
+                        sqlRepo.deleteUserAndAdmin(sqlCfg, target.id)
+                    }
+                    showSnackbar("User '${target.fullName}' dihapus dari Database Online & SQL.")
+                },
                 onFailure = { err -> showSnackbar(err.localizedMessage ?: "Gagal menghapus user.") }
             )
+        }
+    }
+
+    private suspend fun syncMemberRecordToSqlIfConfigured(workspaceId: String, member: UserAccount) {
+        val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+        if (!sqlCfg.isConfigured || !networkMonitor.checkConnectivityNow()) return
+        val records = firestoreRepo.fetchRegisteredSqlUsers(workspaceId, listOf(member))
+        records.firstOrNull()?.let { rec ->
+            sqlRepo.syncSingleUserAndAdmin(sqlCfg, workspaceId, rec)
         }
     }
 
@@ -754,7 +1014,7 @@ class CustomerViewModel(
         }
     }
 
-    // --- Spreadsheet, CSV & Cloud Firestore Customer Database Operations ---
+    // --- Customer Database Operations (Online Firestore + Online SQL + Fixed CSV File) ---
 
     fun shareCustomerDatabaseFile() {
         if (!requireAdmin()) return
@@ -771,7 +1031,7 @@ class CustomerViewModel(
     }
 
     fun importCsvFromUri(uri: Uri) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val ready = bootstrapState.value ?: return
         viewModelScope.launch {
             transientState.update { it.copy(syncState = SyncUiState.Loading) }
@@ -798,7 +1058,12 @@ class CustomerViewModel(
                                 ready.workspaceId,
                                 "Impor CSV: $count baris TO (${diagnostics.mappedLocationsCount} geotag)"
                             )
-                            val msg = "Berhasil impor $count pelanggan ke Cloud Firestore & file tetap."
+                            val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+                            if (sqlCfg.isConfigured) {
+                                val sqlUsers = firestoreRepo.fetchRegisteredSqlUsers(ready.workspaceId, uiState.value.users)
+                                sqlRepo.syncAllEntities(sqlCfg, ready.workspaceId, sqlUsers, customers)
+                            }
+                            val msg = "Berhasil impor $count pelanggan ke Database Online & SQL."
                             transientState.update {
                                 it.copy(
                                     syncState = SyncUiState.Success(msg),
@@ -807,7 +1072,7 @@ class CustomerViewModel(
                             }
                         },
                         onFailure = { err ->
-                            val msg = err.localizedMessage ?: "Gagal menyimpan data CSV ke Firestore."
+                            val msg = err.localizedMessage ?: "Gagal menyimpan data CSV ke Database Online."
                             transientState.update {
                                 it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg)
                             }
@@ -838,7 +1103,7 @@ class CustomerViewModel(
             }
             result.fold(
                 onSuccess = {
-                    showSnackbar("File database diekspor (${customers.size} baris). Siap dibuka di Google Sheets.")
+                    showSnackbar("File database pelanggan diekspor (${customers.size} baris).")
                 },
                 onFailure = { err ->
                     showSnackbar(err.message ?: "Gagal mengekspor CSV.")
@@ -847,201 +1112,15 @@ class CustomerViewModel(
         }
     }
 
-    fun updateDatabaseLinks(
-        sheetUrlInput: String,
-        appsScriptUrlInput: String,
-        syncNow: Boolean,
-        onDone: () -> Unit = {}
-    ) {
-        if (!requireAdmin()) return
-        val wsId = bootstrapState.value?.workspaceId ?: return
-        val cleanSheet = sheetUrlInput.trim()
-        val cleanScript = appsScriptUrlInput.trim()
-
-        var parsedSheet: SheetConfig? = null
-        if (cleanSheet.isNotBlank()) {
-            val res = GoogleSheetUrlParser.parseInput(cleanSheet)
-            if (res.isFailure) {
-                val msg = res.exceptionOrNull()?.message ?: "Link Google Sheet tidak valid."
-                transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
-                return
-            }
-            val cfg = res.getOrThrow()
-            if (cfg.mode == ConnectionMode.APPS_SCRIPT && cleanScript.isBlank()) {
-                parsedSheet = null
-            } else {
-                parsedSheet = cfg
-            }
-        }
-
-        val resolvedScriptRaw = if (cleanScript.isNotBlank()) {
-            cleanScript
-        } else if (cleanSheet.isNotBlank() && parsedSheet == null) {
-            cleanSheet
-        } else {
-            ""
-        }
-
-        var parsedScript: SheetConfig? = null
-        if (resolvedScriptRaw.isNotBlank()) {
-            val res = GoogleSheetUrlParser.parseInput(resolvedScriptRaw)
-            if (res.isFailure) {
-                val msg = res.exceptionOrNull()?.message ?: "URL Apps Script (/exec) tidak valid."
-                transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
-                return
-            }
-            val cfg = res.getOrThrow()
-            if (cfg.mode != ConnectionMode.APPS_SCRIPT) {
-                val msg = "URL Apps Script harus berasal dari script.google.com/macros/s/.../exec."
-                transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
-                return
-            }
-            parsedScript = cfg
-        }
-
-        viewModelScope.launch {
-            val nextMode = when {
-                parsedScript != null -> ConnectionMode.APPS_SCRIPT
-                parsedSheet != null -> ConnectionMode.PUBLIC_SHEET
-                else -> ConnectionMode.LOCAL_ADMIN_SHEET
-            }
-            val nextSheetUrl = parsedSheet?.displayDatabaseLink.orEmpty()
-            val nextScriptUrl = parsedScript?.appsScriptUrl.orEmpty()
-
-            firestoreRepo.updateWorkspaceLinks(
-                workspaceId = wsId,
-                sheetUrl = nextSheetUrl,
-                appsScriptUrl = nextScriptUrl,
-                connectionMode = nextMode
-            ).fold(
-                onSuccess = {
-                    val nextConfig = SheetConfig(
-                        rawInput = nextScriptUrl.ifBlank { parsedSheet?.rawInput.orEmpty() },
-                        mode = nextMode,
-                        spreadsheetId = parsedSheet?.spreadsheetId.orEmpty(),
-                        gid = parsedSheet?.gid ?: "0",
-                        publishedCsvUrl = parsedSheet?.publishedCsvUrl.orEmpty(),
-                        appsScriptUrl = nextScriptUrl,
-                        databaseSheetUrl = nextSheetUrl,
-                        isFixedDatabaseLocked = true,
-                        lastSyncEpochMs = System.currentTimeMillis(),
-                        diagnostics = uiState.value.config.diagnostics
-                    )
-                    store.saveSyncSnapshot(nextConfig, uiState.value.allCustomers)
-                    if (syncNow && nextConfig.mode != ConnectionMode.LOCAL_ADMIN_SHEET) {
-                        performSyncFromGSheetToFirestore(nextConfig, onDone)
-                    } else {
-                        transientState.update {
-                            it.copy(
-                                syncState = SyncUiState.Idle,
-                                snackbarMessage = "Link database disimpan online ke Cloud Firestore."
-                            )
-                        }
-                        onDone()
-                    }
-                },
-                onFailure = { err ->
-                    val msg = err.localizedMessage ?: "Gagal menyimpan link database ke Firestore."
-                    transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
-                }
-            )
-        }
-    }
-
-    fun refreshSync() {
-        viewModelScope.launch {
-            val currentConfig = uiState.value.config
-            if (currentConfig.mode == ConnectionMode.LOCAL_ADMIN_SHEET || !currentConfig.hasCloudLink) {
-                showSnackbar("Data tersinkron real-time dengan Cloud Firestore. Tambahkan link GSheet jika ingin menarik data sheet eksternal.")
-                return@launch
-            }
-            performSyncFromGSheetToFirestore(currentConfig)
-        }
-    }
-
-    fun pushAllCustomersToSheet() {
-        if (!requireAdmin()) return
-        viewModelScope.launch {
-            val config = uiState.value.config
-            if (!config.isWriteEnabled) {
-                showSnackbar("Hubungkan URL Apps Script (/exec) agar dapat mendorong seluruh data ke Google Sheet.")
-                return@launch
-            }
-            val customers = uiState.value.allCustomers
-            transientState.update { it.copy(isSavingMutation = true) }
-            val result = gsheetRepo.syncAllCustomersWithAppsScript(config.appsScriptUrl, customers)
-            transientState.update { it.copy(isSavingMutation = false) }
-            result.fold(
-                onSuccess = {
-                    showSnackbar("${customers.size} baris pelanggan dari Firestore berhasil didorong ke Google Sheet.")
-                },
-                onFailure = { err ->
-                    showSnackbar(err.message ?: "Gagal memperbarui data ke Google Sheet.")
-                }
-            )
-        }
-    }
-
-    private fun performSyncFromGSheetToFirestore(config: SheetConfig, onSuccess: () -> Unit = {}) {
-        val ready = bootstrapState.value ?: return
-        viewModelScope.launch {
-            transientState.update { it.copy(syncState = SyncUiState.Loading) }
-            val previousCustomers = uiState.value.allCustomers
-            val result = gsheetRepo.syncFromSheet(config)
-            result.fold(
-                onSuccess = { syncResult ->
-                    val memberUids = uiState.value.users.map { it.id }.ifEmpty { listOf(authenticatedUid) }
-                    firestoreRepo.batchUpsertCustomers(
-                        workspaceId = ready.workspaceId,
-                        ownerId = authenticatedUid,
-                        memberUids = memberUids,
-                        customers = syncResult.customers
-                    ).fold(
-                        onSuccess = {
-                            val added = findNewlyAddedCustomers(previousCustomers, syncResult.customers)
-                            if (added.isNotEmpty() && previousCustomers.isNotEmpty()) {
-                                firestoreRepo.recordNewToAdditionSummary(
-                                    ready.workspaceId,
-                                    "Ditambahkan ${added.size} data TO baru dari Google Sheet"
-                                )
-                            }
-                            val msg = if (added.isNotEmpty() && previousCustomers.isNotEmpty()) {
-                                "Sinkron GSheet -> Firestore selesai: ${added.size} TO baru ditambahkan."
-                            } else {
-                                "Berhasil sinkronkan ${syncResult.customers.size} data TO ke Cloud Firestore."
-                            }
-                            transientState.update {
-                                it.copy(syncState = SyncUiState.Success(msg), snackbarMessage = msg)
-                            }
-                            onSuccess()
-                        },
-                        onFailure = { err ->
-                            val msg = err.localizedMessage ?: "Gagal menyimpan data GSheet ke Cloud Firestore."
-                            transientState.update {
-                                it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg)
-                            }
-                        }
-                    )
-                },
-                onFailure = { error ->
-                    val msg = error.message ?: "Gagal terhubung ke Google Sheets."
-                    transientState.update {
-                        it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg)
-                    }
-                }
-            )
-        }
-    }
-
     fun quickMarkInspectedToday(customer: Customer) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val updated = customer.copy(tanggalTerakhirDiperiksa = today)
         saveCustomer(customer = updated, isEdit = true)
     }
 
     fun saveCustomer(customer: Customer, isEdit: Boolean, onDone: () -> Unit = {}) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val ready = bootstrapState.value ?: return
         viewModelScope.launch {
             transientState.update { it.copy(isSavingMutation = true) }
@@ -1058,10 +1137,9 @@ class CustomerViewModel(
             fsRes.fold(
                 onSuccess = { docId ->
                     val savedCustomer = customer.copy(id = docId)
-                    val config = uiState.value.config
-                    if (config.isWriteEnabled) {
-                        if (isEdit) gsheetRepo.updateCustomer(config.appsScriptUrl, savedCustomer)
-                        else gsheetRepo.createCustomer(config.appsScriptUrl, savedCustomer)
+                    val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+                    if (sqlCfg.isConfigured) {
+                        sqlRepo.upsertCustomer(sqlCfg, savedCustomer)
                     }
                     if (!isEdit) {
                         firestoreRepo.recordNewToAdditionSummary(
@@ -1073,7 +1151,7 @@ class CustomerViewModel(
                         it.copy(
                             isSavingMutation = false,
                             selectedCustomer = if (isEdit) savedCustomer else it.selectedCustomer,
-                            snackbarMessage = if (isEdit) "Data TO diperbarui di Cloud Firestore." else "Data TO baru disimpan ke Cloud Firestore."
+                            snackbarMessage = if (isEdit) "Data TO diperbarui di Database Online & SQL." else "Data TO baru disimpan ke Database Online & SQL."
                         )
                     }
                     onDone()
@@ -1082,7 +1160,7 @@ class CustomerViewModel(
                     transientState.update {
                         it.copy(
                             isSavingMutation = false,
-                            snackbarMessage = error.localizedMessage ?: "Gagal menyimpan data ke Cloud Firestore."
+                            snackbarMessage = error.localizedMessage ?: "Gagal menyimpan data ke Database Online."
                         )
                     }
                 }
@@ -1091,21 +1169,21 @@ class CustomerViewModel(
     }
 
     fun deleteCustomer(customer: Customer, onDone: () -> Unit = {}) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val ready = bootstrapState.value ?: return
         viewModelScope.launch {
             transientState.update { it.copy(isSavingMutation = true) }
             firestoreRepo.deleteCustomer(ready.workspaceId, customer.id).fold(
                 onSuccess = {
-                    val config = uiState.value.config
-                    if (config.isWriteEnabled) {
-                        gsheetRepo.deleteCustomer(config.appsScriptUrl, customer.id)
+                    val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+                    if (sqlCfg.isConfigured) {
+                        sqlRepo.deleteCustomer(sqlCfg, customer.id)
                     }
                     transientState.update {
                         it.copy(
                             isSavingMutation = false,
                             selectedCustomer = null,
-                            snackbarMessage = "${customer.name} dihapus dari Cloud Firestore."
+                            snackbarMessage = "${customer.name} dihapus dari Database Online & SQL."
                         )
                     }
                     onDone()
@@ -1114,7 +1192,7 @@ class CustomerViewModel(
                     transientState.update {
                         it.copy(
                             isSavingMutation = false,
-                            snackbarMessage = error.localizedMessage ?: "Gagal menghapus pelanggan di Cloud Firestore."
+                            snackbarMessage = error.localizedMessage ?: "Gagal menghapus pelanggan di Database Online."
                         )
                     }
                 }
@@ -1169,6 +1247,7 @@ class CustomerViewModel(
         isQuestion: Boolean,
         referencedCustomer: Customer?
     ) {
+        if (!requireOnline()) return
         val sender = uiState.value.currentUser ?: return
         val wsId = bootstrapState.value?.workspaceId ?: return
         val cleanText = rawText.trim()
@@ -1197,14 +1276,14 @@ class CustomerViewModel(
             )
 
             firestoreRepo.sendChatMessage(wsId, memberUids, message).onFailure { err ->
-                showSnackbar(err.localizedMessage ?: "Gagal mengirim pesan ke Cloud Firestore.")
+                showSnackbar(err.localizedMessage ?: "Gagal mengirim pesan ke Database Online.")
             }
             firestoreRepo.touchPresence(wsId)
         }
     }
 
     fun setChatDisabled(disabled: Boolean) {
-        if (!requireAdmin()) return
+        if (!requireAdmin() || !requireOnline()) return
         val admin = uiState.value.currentUser ?: return
         val wsId = bootstrapState.value?.workspaceId ?: return
         viewModelScope.launch {
@@ -1233,6 +1312,7 @@ class CustomerViewModel(
     }
 
     fun refreshChatNow() {
+        if (!requireOnline()) return
         val wsId = bootstrapState.value?.workspaceId ?: return
         viewModelScope.launch {
             transientState.update { it.copy(presenceNowMs = System.currentTimeMillis()) }
@@ -1252,43 +1332,14 @@ class CustomerViewModel(
         }
     }
 
-    private fun startPresenceAndSheetSyncLoop() {
+    private fun startPresenceLoop() {
         viewModelScope.launch {
-            var cycle = 0
             while (isActive) {
                 delay(30_000L)
-                cycle++
                 val ready = bootstrapState.value ?: continue
+                if (!networkMonitor.checkConnectivityNow()) continue
                 transientState.update { it.copy(presenceNowMs = System.currentTimeMillis()) }
                 firestoreRepo.touchPresence(ready.workspaceId)
-
-                // Admin checks external Google Sheet every 60s if a GSheet URL is linked
-                if (cycle % 2 == 0 && ready.role == UserRole.ADMIN) {
-                    pollExternalGSheetIfLinked(ready.workspaceId)
-                }
-            }
-        }
-    }
-
-    private suspend fun pollExternalGSheetIfLinked(workspaceId: String) {
-        if (transientState.value.isSavingMutation || transientState.value.syncState is SyncUiState.Loading) return
-        val config = uiState.value.config
-        if (!config.hasCloudLink || config.mode == ConnectionMode.LOCAL_ADMIN_SHEET) return
-        val previous = uiState.value.allCustomers
-        gsheetRepo.syncFromSheet(config).onSuccess { syncResult ->
-            val added = findNewlyAddedCustomers(previous, syncResult.customers)
-            if (added.isNotEmpty() && previous.isNotEmpty()) {
-                val memberUids = uiState.value.users.map { it.id }.ifEmpty { listOf(authenticatedUid) }
-                firestoreRepo.batchUpsertCustomers(
-                    workspaceId = workspaceId,
-                    ownerId = authenticatedUid,
-                    memberUids = memberUids,
-                    customers = added
-                )
-                firestoreRepo.recordNewToAdditionSummary(
-                    workspaceId,
-                    "GSheet menambahkan ${added.size} data TO baru"
-                )
             }
         }
     }
@@ -1321,6 +1372,14 @@ class CustomerViewModel(
         )
         chatStore.appendNotification(event)
         ToNotificationHelper.showNewToAddedNotification(getApplication(), added, sourceLabel)
+    }
+
+    private fun requireOnline(): Boolean {
+        if (!networkMonitor.checkConnectivityNow()) {
+            showSnackbar("Membutuhkan koneksi internet aktif untuk melanjutkan.")
+            return false
+        }
+        return true
     }
 
     private fun requireAdmin(): Boolean {

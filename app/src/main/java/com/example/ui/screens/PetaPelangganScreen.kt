@@ -310,7 +310,7 @@ fun PetaPelangganScreen(
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.Sync,
-                                contentDescription = "Sinkronkan Google Sheet",
+                                contentDescription = "Sinkronkan Database Online & SQL",
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
@@ -489,7 +489,7 @@ fun PetaPelangganScreen(
                         ) {
                             Text(
                                 text = if (mappableCustomers.isEmpty()) {
-                                    "Belum ada titik koordinat TO P2TL pada data Sheet"
+                                    "Belum ada titik koordinat TO P2TL di Database Online"
                                 } else {
                                     "${mappableCustomers.size} dari ${uiState.allCustomers.size} TO P2TL dipetakan • Ketuk pin"
                                 },

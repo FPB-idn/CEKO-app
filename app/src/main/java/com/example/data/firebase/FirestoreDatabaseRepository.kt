@@ -2,6 +2,7 @@ package com.example.data.firebase
 
 import android.content.Context
 import com.example.R
+import com.example.data.sql.SqlUserRecord
 import com.example.model.ChatCommunityState
 import com.example.model.ChatMessage
 import com.example.model.ConnectionMode
@@ -14,7 +15,8 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.FirebaseFirestoreSettings
+import com.google.firebase.firestore.MemoryCacheSettings
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -45,9 +47,7 @@ class FirestoreDatabaseRepository(
     private val db: FirebaseFirestore
 ) {
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        createOnlineOnlyFirestore(context)
     )
 
     private val auth = Firebase.auth
@@ -982,7 +982,58 @@ class FirestoreDatabaseRepository(
         }
     }
 
+    suspend fun fetchRegisteredSqlUsers(
+        workspaceId: String,
+        members: List<UserAccount>
+    ): List<SqlUserRecord> {
+        val currentUser = auth.currentUser
+        return members.map { member ->
+            val userSnap = runCatching {
+                db.collection("users").document(member.id).get().await()
+                    .toObject(FirestoreUserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }.getOrNull()
+            val adminSnap = if (member.role == UserRole.ADMIN) {
+                runCatching {
+                    db.collection("admins").document(member.id).get().await()
+                        .toObject(FirestoreAdminRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }.getOrNull()
+            } else null
+
+            val resolvedEmail = userSnap?.email?.takeIf { it.isNotBlank() }
+                ?: adminSnap?.email?.takeIf { it.isNotBlank() }
+                ?: if (currentUser?.uid == member.id) currentUser.email.orEmpty() else "${member.username}@ceko.online"
+
+            SqlUserRecord(
+                uid = member.id,
+                email = resolvedEmail.lowercase(Locale.US),
+                fullName = member.fullName,
+                username = member.username,
+                role = member.role,
+                isActive = member.isActive,
+                photoUrl = member.profilePhotoUri,
+                workspaceId = workspaceId,
+                lastSeenMs = member.lastSeenEpochMs,
+                createdAtMs = member.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                updatedAtMs = System.currentTimeMillis(),
+                grantedBy = adminSnap?.grantedBy.orEmpty()
+            )
+        }
+    }
+
     companion object {
+        private fun createOnlineOnlyFirestore(context: Context): FirebaseFirestore {
+            val db = FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            )
+            runCatching {
+                val settings = FirebaseFirestoreSettings.Builder()
+                    .setLocalCacheSettings(MemoryCacheSettings.newBuilder().build())
+                    .build()
+                db.firestoreSettings = settings
+            }
+            return db
+        }
+
         const val BOOTSTRAPPED_ADMIN_EMAIL = "feby.bhakti@gmail.com"
         const val DEFAULT_TEAM_WORKSPACE_ID = "ulp_cicurug"
         private val SAFE_ID_REGEX = Regex("""^[a-zA-Z0-9_-]{1,128}$""")

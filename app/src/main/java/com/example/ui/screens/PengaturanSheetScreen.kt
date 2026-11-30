@@ -31,6 +31,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -40,12 +42,14 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderShared
-import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -72,9 +76,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import com.example.data.gsheet.GoogleSheetsRepository
-import com.example.model.ConnectionMode
+import com.example.data.sql.OnlineSqlRepository
 import com.example.ui.CustomerUiState
 import com.example.ui.SyncUiState
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -88,7 +93,10 @@ fun PengaturanSheetScreen(
     onShareDatabaseFile: () -> Unit,
     onImportCsv: (Uri) -> Unit,
     onExportCsv: (Uri) -> Unit,
-    onUpdateDatabaseLinks: (sheetUrl: String, appsScriptUrl: String, syncNow: Boolean, onDone: () -> Unit) -> Unit,
+    onExportSqlDump: (Uri) -> Unit,
+    onUpdateSqlConfig: (endpointUrl: String, authToken: String, syncNow: Boolean, onDone: () -> Unit) -> Unit,
+    onSyncAllToSql: () -> Unit,
+    onPullFromSql: () -> Unit,
     onRefreshSync: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -122,7 +130,7 @@ fun PengaturanSheetScreen(
                         color = MaterialTheme.colorScheme.onErrorContainer
                     )
                     Text(
-                        text = "Hanya Admin yang dapat melihat atau mengedit link dan file database pelanggan.",
+                        text = "Hanya Admin yang dapat mengelola server Database SQL Online, mengekspor skrip SQL, dan memperbarui data pelanggan.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onErrorContainer
                     )
@@ -133,11 +141,11 @@ fun PengaturanSheetScreen(
     }
 
     val context = LocalContext.current
-    var isEditingLink by remember { mutableStateOf(false) }
-    var sheetLinkDraft by remember { mutableStateOf(uiState.config.displayDatabaseLink) }
-    var appsScriptDraft by remember { mutableStateOf(uiState.config.appsScriptUrl) }
-    var showGuide by remember { mutableStateOf(!uiState.config.hasCloudLink) }
-    var showAppsScriptCode by remember { mutableStateOf(false) }
+    var isEditingSql by remember { mutableStateOf(false) }
+    var sqlUrlDraft by remember { mutableStateOf(uiState.sqlConfig.endpointUrl) }
+    var sqlTokenDraft by remember { mutableStateOf(uiState.sqlConfig.authToken) }
+    var showTokenPlain by remember { mutableStateOf(false) }
+    var showSqlSchema by remember { mutableStateOf(!uiState.sqlConfig.isConfigured) }
 
     val importCsvLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -151,10 +159,16 @@ fun PengaturanSheetScreen(
         if (uri != null) onExportCsv(uri)
     }
 
-    LaunchedEffect(uiState.config.displayDatabaseLink, uiState.config.appsScriptUrl, isEditingLink) {
-        if (!isEditingLink) {
-            sheetLinkDraft = uiState.config.displayDatabaseLink
-            appsScriptDraft = uiState.config.appsScriptUrl
+    val exportSqlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/sql")
+    ) { uri ->
+        if (uri != null) onExportSqlDump(uri)
+    }
+
+    LaunchedEffect(uiState.sqlConfig.endpointUrl, uiState.sqlConfig.authToken, isEditingSql) {
+        if (!isEditingSql) {
+            sqlUrlDraft = uiState.sqlConfig.endpointUrl
+            sqlTokenDraft = uiState.sqlConfig.authToken
         }
     }
 
@@ -174,17 +188,17 @@ fun PengaturanSheetScreen(
         ) {
             Column {
                 Text(
-                    text = "Database Pelanggan Tetap",
+                    text = "Database Online & SQL",
                     style = MaterialTheme.typography.headlineMedium
                 )
                 Text(
-                    text = "File database pelanggan dibuat otomatis, bersifat tetap (terkunci), dan link database hanya dapat dilihat serta diedit oleh Admin.",
+                    text = "Database pelanggan TO, user, dan admin tersimpan online secara real-time dan dapat disinkronkan langsung ke server SQL Online (LibSQL / Turso HTTPS).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
-            // Fixed Database Status & File Card
+            // Online Database & Fixed Backup File Card
             Card(
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.cardColors(
@@ -213,15 +227,15 @@ fun PengaturanSheetScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                             Column {
                                 Text(
-                                    text = when (uiState.config.mode) {
-                                        ConnectionMode.APPS_SCRIPT -> "Database Tetap • Cloud 2-Arah"
-                                        ConnectionMode.PUBLIC_SHEET -> "Database Tetap • GSheet Publik"
-                                        else -> "Database Tetap • File Perangkat"
+                                    text = if (uiState.sqlConfig.isConfigured) {
+                                        "Database Online + SQL Aktif"
+                                    } else {
+                                        "Database Online Aktif"
                                     },
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "${uiState.allCustomers.size} pelanggan • ${uiState.mappedCount} geotag • Diperbarui ${LocationAndIntentHelper.formatTimestamp(uiState.config.lastSyncEpochMs)}",
+                                    text = "${uiState.allCustomers.size} TO • ${uiState.totalAdminsCount} Admin • ${uiState.totalActiveUsersCount} User terdaftar",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -243,7 +257,7 @@ fun PengaturanSheetScreen(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Tetap",
+                                    text = if (uiState.isNetworkOnline) "Online" else "Offline",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -271,7 +285,7 @@ fun PengaturanSheetScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "File Database Terbuat Otomatis:",
+                                    text = "Arsip Pelanggan Tetap:",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -300,21 +314,19 @@ fun PengaturanSheetScreen(
                         ) {
                             Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Buka / Bagikan File")
+                            Text("Bagikan .CSV")
                         }
-                        if (uiState.config.hasCloudLink && uiState.config.mode != ConnectionMode.LOCAL_ADMIN_SHEET) {
-                            OutlinedButton(
-                                onClick = onRefreshSync,
-                                enabled = uiState.syncState !is SyncUiState.Loading,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("db_refresh_button")
-                            ) {
-                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Sinkronkan")
-                            }
+                        OutlinedButton(
+                            onClick = onRefreshSync,
+                            enabled = uiState.isNetworkOnline && uiState.syncState !is SyncUiState.Loading,
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("db_refresh_button")
+                        ) {
+                            Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Sinkronkan")
                         }
                     }
 
@@ -324,6 +336,7 @@ fun PengaturanSheetScreen(
                     ) {
                         FilledTonalButton(
                             onClick = onAddCustomerClick,
+                            enabled = uiState.isNetworkOnline,
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()
@@ -334,9 +347,7 @@ fun PengaturanSheetScreen(
                             Text("Isi Data & Foto")
                         }
                         OutlinedButton(
-                            onClick = {
-                                exportCsvLauncher.launch(uiState.customerDbFileName)
-                            },
+                            onClick = { exportCsvLauncher.launch(uiState.customerDbFileName) },
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()
@@ -344,7 +355,7 @@ fun PengaturanSheetScreen(
                         ) {
                             Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Simpan Salinan")
+                            Text("Ekspor .CSV")
                         }
                     }
 
@@ -352,6 +363,7 @@ fun PengaturanSheetScreen(
                         onClick = {
                             importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/*"))
                         },
+                        enabled = uiState.isNetworkOnline,
                         modifier = Modifier
                             .fillMaxWidth()
                             .minimumInteractiveComponentSize()
@@ -359,12 +371,12 @@ fun PengaturanSheetScreen(
                     ) {
                         Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Impor Tambahan dari .CSV ke File Tetap")
+                        Text("Impor Data TO dari .CSV ke Database Online")
                     }
                 }
             }
 
-            // Admin-only View & Edit Database Link Card
+            // Online SQL Server Endpoint Configuration Card
             Card(
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -384,124 +396,173 @@ fun PengaturanSheetScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Link,
+                                imageVector = Icons.Rounded.Storage,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Column {
                                 Text(
-                                    text = "Link Database Pelanggan (Admin)",
+                                    text = "Server Database SQL Online",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "Lihat, salin, buka, atau edit tautan Google Sheets / Apps Script.",
+                                    text = "Simpan tabel admins, users, & customers ke SQL Online (LibSQL / Turso HTTPS).",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
-                        if (!isEditingLink) {
+                        if (!isEditingSql) {
                             FilledTonalButton(
                                 onClick = {
-                                    sheetLinkDraft = uiState.config.displayDatabaseLink
-                                    appsScriptDraft = uiState.config.appsScriptUrl
-                                    isEditingLink = true
+                                    sqlUrlDraft = uiState.sqlConfig.endpointUrl
+                                    sqlTokenDraft = uiState.sqlConfig.authToken
+                                    isEditingSql = true
                                 },
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
-                                    .testTag("db_edit_link_button")
+                                    .testTag("db_edit_sql_button")
                             ) {
                                 Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Edit Link")
+                                Text("Atur SQL")
                             }
                         }
                     }
 
-                    if (!isEditingLink) {
-                        // Read-only view of the active database link(s)
-                        val sheetUrl = uiState.config.displayDatabaseLink
-                        val scriptUrl = uiState.config.appsScriptUrl
-
+                    if (!isEditingSql) {
                         DatabaseLinkReadOnlyBox(
-                            label = "Link Google Sheets",
-                            url = sheetUrl,
-                            emptyText = "Belum ditautkan (menggunakan file tetap ${uiState.customerDbFileName})",
+                            label = "Endpoint SQL Online (HTTPS / libsql://)",
+                            url = uiState.sqlConfig.endpointUrl,
+                            emptyText = "Belum dikonfigurasi — ketuk 'Atur SQL' atau isi ONLINE_SQL_URL di Secrets AI Studio.",
                             onCopy = {
-                                LocationAndIntentHelper.copyToClipboard(context, "Link Google Sheets", sheetUrl)
+                                LocationAndIntentHelper.copyToClipboard(
+                                    context,
+                                    "Endpoint SQL Online",
+                                    uiState.sqlConfig.endpointUrl
+                                )
                             },
                             onOpen = {
-                                LocationAndIntentHelper.openUrlInBrowser(context, sheetUrl)
+                                val normalized = uiState.sqlConfig.endpointUrl
+                                    .replaceFirst("libsql://", "https://", ignoreCase = true)
+                                LocationAndIntentHelper.openUrlInBrowser(context, normalized)
                             },
-                            copyTag = "db_copy_sheet_link_button",
-                            openTag = "db_open_sheet_link_button"
+                            copyTag = "db_copy_sql_url_button",
+                            openTag = "db_open_sql_url_button"
                         )
 
-                        DatabaseLinkReadOnlyBox(
-                            label = "Link Apps Script (/exec)",
-                            url = scriptUrl,
-                            emptyText = "Belum diatur (opsional untuk sinkronisasi 2-arah)",
-                            onCopy = {
-                                LocationAndIntentHelper.copyToClipboard(context, "Link Apps Script", scriptUrl)
-                            },
-                            onOpen = {
-                                LocationAndIntentHelper.openUrlInBrowser(context, scriptUrl)
-                            },
-                            copyTag = "db_copy_script_link_button",
-                            openTag = "db_open_script_link_button"
-                        )
+                        if (uiState.sqlConfig.isConfigured) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "Tabel SQL: admins (${uiState.sqlConfig.sqlAdminsCount}) • users (${uiState.sqlConfig.sqlUsersCount}) • customers (${uiState.sqlConfig.sqlCustomersCount})",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    if (uiState.sqlConfig.lastStatusMessage.isNotBlank()) {
+                                        Text(
+                                            text = uiState.sqlConfig.lastStatusMessage,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (uiState.sqlConfig.lastSyncEpochMs > 0L) {
+                                        Text(
+                                            text = "Sinkron SQL terakhir: ${LocationAndIntentHelper.formatTimestamp(uiState.sqlConfig.lastSyncEpochMs)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = onSyncAllToSql,
+                                    enabled = uiState.isNetworkOnline && uiState.syncState !is SyncUiState.Loading,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("db_push_sql_button")
+                                ) {
+                                    Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Sinkron ke SQL")
+                                }
+                                OutlinedButton(
+                                    onClick = onPullFromSql,
+                                    enabled = uiState.isNetworkOnline && uiState.syncState !is SyncUiState.Loading,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("db_pull_sql_button")
+                                ) {
+                                    Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Tarik dari SQL")
+                                }
+                            }
+                        }
                     } else {
                         OutlinedTextField(
-                            value = sheetLinkDraft,
-                            onValueChange = { sheetLinkDraft = it },
-                            label = { Text("Link Google Sheets (https://docs.google.com/spreadsheets/d/...)") },
-                            placeholder = { Text("https://docs.google.com/spreadsheets/d/...") },
-                            maxLines = 3,
+                            value = sqlUrlDraft,
+                            onValueChange = { sqlUrlDraft = it },
+                            label = { Text("URL Database SQL Online (https://...turso.io atau libsql://...)") },
+                            placeholder = { Text("https://ceko-p2tl-org.turso.io") },
+                            maxLines = 2,
                             trailingIcon = {
                                 IconButton(
                                     onClick = {
                                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                         val clipText = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
                                         if (!clipText.isNullOrBlank()) {
-                                            sheetLinkDraft = clipText.trim()
+                                            sqlUrlDraft = clipText.trim()
                                         }
                                     },
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
-                                    Icon(Icons.Rounded.ContentPaste, contentDescription = "Tempel link Google Sheets")
+                                    Icon(Icons.Rounded.ContentPaste, contentDescription = "Tempel URL SQL Online")
                                 }
                             },
                             textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("db_url_input")
+                                .testTag("db_sql_url_input")
                         )
 
                         OutlinedTextField(
-                            value = appsScriptDraft,
-                            onValueChange = { appsScriptDraft = it },
-                            label = { Text("Link Google Apps Script /exec (Opsional 2-Arah)") },
-                            placeholder = { Text("https://script.google.com/macros/s/.../exec") },
-                            maxLines = 3,
+                            value = sqlTokenDraft,
+                            onValueChange = { sqlTokenDraft = it },
+                            label = { Text("Auth Token SQL Online (Bearer JWT)") },
+                            placeholder = { Text("eyJhbGciOiJFZERTQSIs...") },
+                            singleLine = true,
+                            visualTransformation = if (showTokenPlain) VisualTransformation.None else PasswordVisualTransformation(),
                             trailingIcon = {
                                 IconButton(
-                                    onClick = {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        val clipText = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                                        if (!clipText.isNullOrBlank()) {
-                                            appsScriptDraft = clipText.trim()
-                                        }
-                                    },
+                                    onClick = { showTokenPlain = !showTokenPlain },
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
-                                    Icon(Icons.Rounded.ContentPaste, contentDescription = "Tempel link Apps Script")
+                                    Icon(
+                                        imageVector = if (showTokenPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = "Tampilkan / sembunyikan token"
+                                    )
                                 }
                             },
                             textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("db_apps_script_input")
+                                .testTag("db_sql_token_input")
                         )
 
                         Row(
@@ -510,46 +571,48 @@ fun PengaturanSheetScreen(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    isEditingLink = false
-                                    sheetLinkDraft = uiState.config.displayDatabaseLink
-                                    appsScriptDraft = uiState.config.appsScriptUrl
+                                    isEditingSql = false
+                                    sqlUrlDraft = uiState.sqlConfig.endpointUrl
+                                    sqlTokenDraft = uiState.sqlConfig.authToken
                                 },
                                 enabled = uiState.syncState !is SyncUiState.Loading,
                                 modifier = Modifier
                                     .weight(1f)
                                     .minimumInteractiveComponentSize()
-                                    .testTag("db_cancel_edit_link_button")
+                                    .testTag("db_cancel_sql_button")
                             ) {
                                 Text("Batal")
                             }
                             OutlinedButton(
                                 onClick = {
-                                    onUpdateDatabaseLinks(sheetLinkDraft, appsScriptDraft, false) {
-                                        isEditingLink = false
+                                    onUpdateSqlConfig(sqlUrlDraft, sqlTokenDraft, false) {
+                                        isEditingSql = false
                                     }
                                 },
                                 enabled = uiState.syncState !is SyncUiState.Loading,
                                 modifier = Modifier
                                     .weight(1f)
                                     .minimumInteractiveComponentSize()
-                                    .testTag("db_save_link_only_button")
+                                    .testTag("db_save_sql_only_button")
                             ) {
-                                Text("Simpan Link")
+                                Text("Simpan")
                             }
                         }
 
                         Button(
                             onClick = {
-                                onUpdateDatabaseLinks(sheetLinkDraft, appsScriptDraft, true) {
-                                    isEditingLink = false
+                                onUpdateSqlConfig(sqlUrlDraft, sqlTokenDraft, true) {
+                                    isEditingSql = false
                                 }
                             },
-                            enabled = uiState.syncState !is SyncUiState.Loading &&
-                                (sheetLinkDraft.isNotBlank() || appsScriptDraft.isNotBlank()),
+                            enabled = uiState.isNetworkOnline &&
+                                uiState.syncState !is SyncUiState.Loading &&
+                                sqlUrlDraft.isNotBlank() &&
+                                sqlTokenDraft.isNotBlank(),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .minimumInteractiveComponentSize()
-                                .testTag("db_connect_sync_button")
+                                .testTag("db_connect_sql_sync_button")
                         ) {
                             if (uiState.syncState is SyncUiState.Loading) {
                                 CircularProgressIndicator(
@@ -558,11 +621,11 @@ fun PengaturanSheetScreen(
                                     color = MaterialTheme.colorScheme.onPrimary
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Menyimpan & Menyinkronkan…")
+                                Text("Menyinkronkan ke SQL…")
                             } else {
                                 Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Simpan & Sinkronkan")
+                                Text("Simpan & Sinkronkan Semua Tabel SQL")
                             }
                         }
                     }
@@ -595,7 +658,96 @@ fun PengaturanSheetScreen(
                 }
             }
 
-            // Sheet Diagnostics Card (Fixed 17-column schema)
+            // SQL Schema & .SQL Dump Card
+            Card(
+                shape = MaterialTheme.shapes.large,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Skema & Ekspor File .SQL",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Mencakup tabel admins, users, dan customers siap impor ke server SQL mana pun.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = { showSqlSchema = !showSqlSchema },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(
+                                imageVector = if (showSqlSchema) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (showSqlSchema) "Tutup skema SQL" else "Lihat skema SQL"
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { exportSqlLauncher.launch(OnlineSqlRepository.SQL_DUMP_FILE_NAME) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("db_export_sql_dump_button")
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Ekspor File .SQL")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                LocationAndIntentHelper.copyToClipboard(
+                                    context,
+                                    "Skema DDL SQL CEKO",
+                                    OnlineSqlRepository.FULL_SCHEMA_PREVIEW
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("db_copy_sql_ddl_button")
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Salin DDL SQL")
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showSqlSchema) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = OnlineSqlRepository.FULL_SCHEMA_PREVIEW,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily
+                                ),
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Fixed Column Diagnostics
             uiState.config.diagnostics?.let { diag ->
                 if (diag.detectedHeaders.isNotEmpty()) {
                     Card(
@@ -610,7 +762,7 @@ fun PengaturanSheetScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Struktur Kolom Tetap",
+                                    text = "Kolom Tabel Customers (17 Kolom)",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Icon(
@@ -622,8 +774,7 @@ fun PengaturanSheetScreen(
                             }
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "${diag.totalRows} baris pelanggan • ${diag.mappedLocationsCount} geotag aktif" +
-                                    if (diag.geocodedCount > 0) " (${diag.geocodedCount} di-geocode dari alamat)" else "",
+                                text = "${diag.totalRows} baris pelanggan • ${diag.mappedLocationsCount} geotag aktif",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -643,135 +794,6 @@ fun PengaturanSheetScreen(
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                         )
                                     }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Setup Guide & Templates
-            Card(
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Panduan Format Geotag & Apps Script",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        IconButton(
-                            onClick = { showGuide = !showGuide },
-                            modifier = Modifier.minimumInteractiveComponentSize()
-                        ) {
-                            Icon(
-                                imageVector = if (showGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = if (showGuide) "Sembunyikan panduan" else "Tampilkan panduan"
-                            )
-                        }
-                    }
-
-                    AnimatedVisibility(visible = showGuide) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(
-                                text = "1. Struktur Kolom GSheet:\n" +
-                                    "NO, IDPELANGGAN, Nama, Alamat, Tarif, Daya, Gardu, Tiang, Latitude, Longitude, Foto lokasi, MEREKKWH, NOMORKWH, kategori DLPD, Sub DLPD, Tanggal Terakhir diperiksa, Keterangan tambahan.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = {
-                                        LocationAndIntentHelper.copyToClipboard(
-                                            context,
-                                            "Header CSV Pelanggan",
-                                            GoogleSheetsRepository.CSV_TEMPLATE_HEADER
-                                        )
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("copy_csv_header_button")
-                                ) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Salin Header", style = MaterialTheme.typography.labelMedium)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        LocationAndIntentHelper.copyToClipboard(
-                                            context,
-                                            "Contoh Data CSV",
-                                            GoogleSheetsRepository.CSV_TEMPLATE_WITH_EXAMPLE
-                                        )
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("copy_csv_sample_button")
-                                ) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Salin Contoh", style = MaterialTheme.typography.labelMedium)
-                                }
-                            }
-
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                            Text(
-                                text = "2. Sinkronisasi Cloud Google Sheets (Apps Script):\n" +
-                                    "Impor file ${uiState.customerDbFileName} ke Google Sheets, lalu buka Ekstensi → Apps Script, tempel kode di bawah, dan Deploy → Web App (akses: Siapa saja).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = {
-                                        LocationAndIntentHelper.copyToClipboard(
-                                            context,
-                                            "Kode Google Apps Script",
-                                            GoogleSheetsRepository.APPS_SCRIPT_TEMPLATE
-                                        )
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("copy_apps_script_button")
-                                ) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Salin Apps Script", style = MaterialTheme.typography.labelMedium)
-                                }
-                                TextButton(
-                                    onClick = { showAppsScriptCode = !showAppsScriptCode },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Icon(Icons.Rounded.Code, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(if (showAppsScriptCode) "Tutup Kode" else "Lihat Kode")
-                                }
-                            }
-
-                            AnimatedVisibility(visible = showAppsScriptCode) {
-                                Surface(
-                                    shape = MaterialTheme.shapes.small,
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = GoogleSheetsRepository.APPS_SCRIPT_TEMPLATE,
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            fontFamily = JetBrainsMonoFontFamily
-                                        ),
-                                        modifier = Modifier.padding(12.dp)
-                                    )
                                 }
                             }
                         }
@@ -831,7 +853,7 @@ internal fun DatabaseLinkReadOnlyBox(
                     ) {
                         Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Salin Link", style = MaterialTheme.typography.labelMedium)
+                        Text("Salin URL", style = MaterialTheme.typography.labelMedium)
                     }
                     FilledTonalButton(
                         onClick = onOpen,
@@ -842,7 +864,7 @@ internal fun DatabaseLinkReadOnlyBox(
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Buka Link", style = MaterialTheme.typography.labelMedium)
+                        Text("Buka Endpoint", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }

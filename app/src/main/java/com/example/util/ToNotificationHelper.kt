@@ -19,7 +19,7 @@ object ToNotificationHelper {
 
     private const val CHANNEL_ID = "ceko_to_updates"
     private const val CHANNEL_NAME = "Pembaruan Data TO P2TL"
-    private const val CHANNEL_DESC = "Notifikasi saat Admin menambahkan data TO baru di Google Sheet"
+    private const val CHANNEL_DESC = "Notifikasi saat Admin menambahkan data TO baru ke Database Online"
 
     fun hasNotificationPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -52,7 +52,7 @@ object ToNotificationHelper {
     fun showNewToAddedNotification(
         context: Context,
         addedCustomers: List<Customer>,
-        sourceLabel: String = "Google Sheet"
+        sourceLabel: String = "Database Online"
     ) {
         if (addedCustomers.isEmpty()) return
         ensureChannel(context)

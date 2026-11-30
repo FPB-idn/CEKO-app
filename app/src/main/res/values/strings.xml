@@ -18,7 +18,7 @@
     <string name="add_customer">Tambah Pelanggan</string>
     <string name="edit_customer">Ubah Data</string>
     <string name="delete_customer">Hapus</string>
-    <string name="empty_sheet_title">Hubungkan Database Google Sheets</string>
-    <string name="empty_sheet_subtitle">Tempel tautan Google Sheet publik atau URL Google Apps Script untuk memetakan lokasi dan informasi pelanggan secara otomatis.</string>
-    <string name="connect_sheet_cta">Hubungkan GSheet Sekarang</string>
+    <string name="empty_sheet_title">Database Online &amp; SQL P2TL Siap</string>
+    <string name="empty_sheet_subtitle">Kelola data TO, user, dan admin secara online melalui Cloud Database &amp; SQL Online tanpa Google Sheets.</string>
+    <string name="connect_sheet_cta">Kelola Database SQL Online</string>
 </resources>

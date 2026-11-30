@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -32,19 +34,23 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AdminPanelSettings
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EventAvailable
-import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.FolderShared
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.MailOutline
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Visibility
@@ -82,6 +88,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -89,23 +96,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.FolderShared
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.UploadFile
-import androidx.compose.ui.platform.LocalContext
-import com.example.data.gsheet.GoogleSheetsRepository
-import com.example.model.ConnectionMode
+import com.example.data.firebase.FirestoreWorkspaceInvite
+import com.example.data.sql.OnlineSqlRepository
 import com.example.model.Customer
 import com.example.model.UserAccount
 import com.example.model.UserRole
@@ -117,8 +109,8 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.util.LocationAndIntentHelper
 
 private enum class AdminDashboardTab(val label: String) {
-    GSHEET("Database GSheet"),
-    USERS("Kelola User")
+    SQL_DATABASE("Database SQL"),
+    USERS("User & Admin")
 }
 
 private enum class UserFilterOption(val label: String) {
@@ -132,20 +124,18 @@ private enum class UserFilterOption(val label: String) {
 fun AdminMenuScreen(
     uiState: CustomerUiState,
     onUpdateOwnProfilePhoto: (Uri) -> Unit,
-    onCreateUser: (fullName: String, username: String, password: String, role: UserRole, onDone: () -> Unit) -> Unit,
+    onInviteMember: (email: String, fullName: String, role: UserRole, onDone: () -> Unit) -> Unit,
+    onRevokeInvite: (FirestoreWorkspaceInvite) -> Unit,
     onUpdateUser: (target: UserAccount, fullName: String, role: UserRole, newPhotoUri: Uri?, onDone: () -> Unit) -> Unit,
     onToggleUserActive: (UserAccount) -> Unit,
-    onResetUserPassword: (UserAccount, String, () -> Unit) -> Unit,
     onDeleteUser: (UserAccount) -> Unit,
-    onSyncUsersToSheet: () -> Unit,
+    onSyncAllToSql: () -> Unit,
+    onPullFromSql: () -> Unit,
+    onExportSqlDump: (Uri) -> Unit,
     onExportAccountDb: (Uri) -> Unit,
-    onImportAccountDb: (Uri) -> Unit,
-    onConnectAccountSheet: (String) -> Unit,
-    onChangeOwnPassword: (oldPass: String, newPass: String, onDone: () -> Unit) -> Unit,
-    onUpdateDatabaseLinks: (sheetUrl: String, appsScriptUrl: String, syncNow: Boolean, onDone: () -> Unit) -> Unit,
+    onUpdateSqlConfig: (endpointUrl: String, authToken: String, syncNow: Boolean, onDone: () -> Unit) -> Unit,
     onShareDatabaseFile: () -> Unit,
-    onRefreshSyncSheet: () -> Unit,
-    onPushAllToSheet: () -> Unit,
+    onRefreshSync: () -> Unit,
     onAddCustomer: () -> Unit,
     onEditCustomer: (Customer) -> Unit,
     onQuickMarkInspectedToday: (Customer) -> Unit,
@@ -154,7 +144,6 @@ fun AdminMenuScreen(
     onLogout: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Explicit defense-in-depth authorization check
     if (!uiState.isAdmin) {
         Box(
             modifier = modifier
@@ -199,32 +188,24 @@ fun AdminMenuScreen(
     }
 
     val context = LocalContext.current
-    var activeTab by remember { mutableStateOf(AdminDashboardTab.GSHEET) }
+    var activeTab by remember { mutableStateOf(AdminDashboardTab.SQL_DATABASE) }
     var sheetSearchQuery by remember { mutableStateOf("") }
     var userSearchQuery by remember { mutableStateOf("") }
     var userFilter by remember { mutableStateOf(UserFilterOption.ALL) }
-    var isEditingCustomerLink by remember { mutableStateOf(false) }
-    var sheetLinkDraft by remember { mutableStateOf(uiState.config.displayDatabaseLink) }
-    var appsScriptDraft by remember { mutableStateOf(uiState.config.appsScriptUrl) }
-    var accountSheetUrlDraft by remember { mutableStateOf(uiState.accountDbConfig.accountAppsScriptUrl) }
-    var showAccountCloudConfig by remember { mutableStateOf(false) }
+    var isEditingSqlEndpoint by remember { mutableStateOf(false) }
+    var sqlUrlDraft by remember { mutableStateOf(uiState.sqlConfig.endpointUrl) }
+    var sqlTokenDraft by remember { mutableStateOf(uiState.sqlConfig.authToken) }
+    var showTokenPlain by remember { mutableStateOf(false) }
 
-    var showAddUserDialog by remember { mutableStateOf(false) }
+    var showInviteUserDialog by remember { mutableStateOf(false) }
     var editUserTarget by remember { mutableStateOf<UserAccount?>(null) }
-    var resetPasswordTarget by remember { mutableStateOf<UserAccount?>(null) }
     var deleteUserTarget by remember { mutableStateOf<UserAccount?>(null) }
     var deleteCustomerTarget by remember { mutableStateOf<Customer?>(null) }
-    var showChangeOwnPasswordDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(uiState.config.displayDatabaseLink, uiState.config.appsScriptUrl, isEditingCustomerLink) {
-        if (!isEditingCustomerLink) {
-            sheetLinkDraft = uiState.config.displayDatabaseLink
-            appsScriptDraft = uiState.config.appsScriptUrl
-        }
-    }
-    LaunchedEffect(uiState.accountDbConfig.accountAppsScriptUrl) {
-        if (uiState.accountDbConfig.accountAppsScriptUrl.isNotBlank() && accountSheetUrlDraft.isBlank()) {
-            accountSheetUrlDraft = uiState.accountDbConfig.accountAppsScriptUrl
+    LaunchedEffect(uiState.sqlConfig.endpointUrl, uiState.sqlConfig.authToken, isEditingSqlEndpoint) {
+        if (!isEditingSqlEndpoint) {
+            sqlUrlDraft = uiState.sqlConfig.endpointUrl
+            sqlTokenDraft = uiState.sqlConfig.authToken
         }
     }
 
@@ -240,10 +221,10 @@ fun AdminMenuScreen(
         if (uri != null) onExportAccountDb(uri)
     }
 
-    val importAccountLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+    val exportSqlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/sql")
     ) { uri ->
-        if (uri != null) onImportAccountDb(uri)
+        if (uri != null) onExportSqlDump(uri)
     }
 
     val activeViewersCount = remember(uiState.users) {
@@ -259,7 +240,7 @@ fun AdminMenuScreen(
         }
     }
 
-    val dashboardSheetRows = remember(uiState.allCustomers, sheetSearchQuery) {
+    val dashboardRows = remember(uiState.allCustomers, sheetSearchQuery) {
         val q = sheetSearchQuery.trim().lowercase()
         if (q.isBlank()) {
             uiState.allCustomers
@@ -320,7 +301,7 @@ fun AdminMenuScreen(
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(
-                            text = "Pusat kendali terotorisasi P2TL ULP CICURUG untuk file akun & database Google Sheet.",
+                            text = "Pusat kendali online P2TL ULP CICURUG untuk Database SQL, data TO, user & admin terdaftar.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -379,7 +360,7 @@ fun AdminMenuScreen(
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "@${me?.username.orEmpty()} • Hak Akses Penuh",
+                                    text = "@${me?.username.orEmpty()} • Admin Online",
                                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -406,15 +387,16 @@ fun AdminMenuScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             OutlinedButton(
-                                onClick = { showChangeOwnPasswordDialog = true },
+                                onClick = onSyncAllToSql,
+                                enabled = uiState.isNetworkOnline && uiState.sqlConfig.isConfigured && uiState.syncState !is SyncUiState.Loading,
                                 modifier = Modifier
                                     .weight(1f)
                                     .minimumInteractiveComponentSize()
-                                    .testTag("admin_change_password_button")
+                                    .testTag("admin_quick_sql_sync_button")
                             ) {
-                                Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Ganti Password")
+                                Text("Sinkron SQL", maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = onLogout,
@@ -446,7 +428,7 @@ fun AdminMenuScreen(
                         AdminStatCard(
                             icon = Icons.Rounded.TableChart,
                             value = "${uiState.allCustomers.size}",
-                            label = "Baris (${uiState.mappedCount} geotag)",
+                            label = "Data TO (${uiState.mappedCount} geotag)",
                             modifier = Modifier.weight(1f)
                         )
                         AdminStatCard(
@@ -473,25 +455,20 @@ fun AdminMenuScreen(
                         AdminStatCard(
                             icon = Icons.Rounded.People,
                             value = "${activeViewersCount + adminCount}",
-                            label = "$adminCount Admin • $activeViewersCount Viewer",
+                            label = "$adminCount Admin • $activeViewersCount User (${uiState.onlineUsersCount} online)",
                             modifier = Modifier.weight(1f)
                         )
                         AdminStatCard(
                             icon = Icons.Rounded.CloudDone,
-                            value = when (uiState.config.mode) {
-                                ConnectionMode.APPS_SCRIPT -> "2-Arah"
-                                ConnectionMode.PUBLIC_SHEET -> "Publik"
-                                ConnectionMode.LOCAL_ADMIN_SHEET -> "Lokal"
-                                ConnectionMode.NONE -> "Kosong"
-                            },
-                            label = "Status GSheet",
+                            value = if (uiState.sqlConfig.isConfigured) "SQL+Cloud" else "Online",
+                            label = if (uiState.isNetworkOnline) "Jaringan Aktif" else "Offline",
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
             }
 
-            // Segmented Switcher between Direct GSheet Database Interface & User Management
+            // Segmented Switcher between Online SQL Database & User/Admin Management
             item {
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     AdminDashboardTab.entries.forEachIndexed { index, tab ->
@@ -505,8 +482,8 @@ fun AdminMenuScreen(
                             icon = {
                                 SegmentedButtonDefaults.Icon(active = activeTab == tab) {
                                     Icon(
-                                        imageVector = if (tab == AdminDashboardTab.GSHEET) {
-                                            Icons.Rounded.TableChart
+                                        imageVector = if (tab == AdminDashboardTab.SQL_DATABASE) {
+                                            Icons.Rounded.Storage
                                         } else {
                                             Icons.Rounded.People
                                         },
@@ -516,7 +493,7 @@ fun AdminMenuScreen(
                                 }
                             },
                             modifier = Modifier.testTag(
-                                if (tab == AdminDashboardTab.GSHEET) "dashboard_tab_gsheet" else "dashboard_tab_users"
+                                if (tab == AdminDashboardTab.SQL_DATABASE) "dashboard_tab_sql" else "dashboard_tab_users"
                             )
                         ) {
                             Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -525,8 +502,8 @@ fun AdminMenuScreen(
                 }
             }
 
-            if (activeTab == AdminDashboardTab.GSHEET) {
-                // Fixed Customer Database File + Admin View/Edit Database Link Card
+            if (activeTab == AdminDashboardTab.SQL_DATABASE) {
+                // Online SQL Endpoint & Fixed Backup File Card
                 item {
                     Card(
                         shape = MaterialTheme.shapes.large,
@@ -555,11 +532,11 @@ fun AdminMenuScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Column {
                                         Text(
-                                            text = "Database Pelanggan Tetap",
+                                            text = "Database Online & SQL",
                                             style = MaterialTheme.typography.titleMedium
                                         )
                                         Text(
-                                            text = "${uiState.customerDbFileName} • Terkunci (Tidak Dapat Dihapus)",
+                                            text = "${uiState.customerDbFileName} • ${OnlineSqlRepository.SQL_DUMP_FILE_NAME}",
                                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                             color = MaterialTheme.colorScheme.primary
                                         )
@@ -571,7 +548,7 @@ fun AdminMenuScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Settings,
-                                        contentDescription = "Pengaturan File & Template"
+                                        contentDescription = "Pengaturan Database & Skema SQL"
                                     )
                                 }
                             }
@@ -589,38 +566,62 @@ fun AdminMenuScreen(
                                 ) {
                                     Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Buka / Bagikan File", maxLines = 1)
+                                    Text("Bagikan .CSV", maxLines = 1)
                                 }
-                                if (uiState.config.isWriteEnabled) {
-                                    OutlinedButton(
-                                        onClick = onPushAllToSheet,
-                                        enabled = !uiState.isSavingMutation,
+                                OutlinedButton(
+                                    onClick = { exportSqlLauncher.launch(OnlineSqlRepository.SQL_DUMP_FILE_NAME) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("dashboard_export_sql_button")
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Ekspor .SQL", maxLines = 1)
+                                }
+                            }
+
+                            if (uiState.sqlConfig.isConfigured) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = onSyncAllToSql,
+                                        enabled = uiState.isNetworkOnline && uiState.syncState !is SyncUiState.Loading,
                                         modifier = Modifier
                                             .weight(1f)
                                             .minimumInteractiveComponentSize()
-                                            .testTag("dashboard_push_all_button")
+                                            .testTag("dashboard_push_sql_button")
                                     ) {
-                                        if (uiState.isSavingMutation) {
-                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                        } else {
-                                            Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                        }
-                                        Text("Dorong ke GSheet", maxLines = 1)
-                                    }
-                                } else if (uiState.config.hasCloudLink && uiState.config.mode != ConnectionMode.LOCAL_ADMIN_SHEET) {
-                                    OutlinedButton(
-                                        onClick = onRefreshSyncSheet,
-                                        enabled = uiState.syncState !is SyncUiState.Loading,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .minimumInteractiveComponentSize()
-                                    ) {
-                                        Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Muat Ulang", maxLines = 1)
+                                        Text("Sinkron SQL", maxLines = 1)
                                     }
+                                    OutlinedButton(
+                                        onClick = onPullFromSql,
+                                        enabled = uiState.isNetworkOnline && uiState.syncState !is SyncUiState.Loading,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("dashboard_pull_sql_button")
+                                    ) {
+                                        Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Tarik SQL", maxLines = 1)
+                                    }
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onRefreshSync,
+                                    enabled = uiState.isNetworkOnline && uiState.syncState !is SyncUiState.Loading,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Segarkan Sinkronisasi Online")
                                 }
                             }
 
@@ -636,74 +637,61 @@ fun AdminMenuScreen(
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Link,
+                                        imageVector = Icons.Rounded.Storage,
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Link Database (Khusus Admin)",
+                                        text = "Koneksi Server SQL Online",
                                         style = MaterialTheme.typography.titleSmall
                                     )
                                 }
-                                if (!isEditingCustomerLink) {
+                                if (!isEditingSqlEndpoint) {
                                     FilledTonalButton(
                                         onClick = {
-                                            sheetLinkDraft = uiState.config.displayDatabaseLink
-                                            appsScriptDraft = uiState.config.appsScriptUrl
-                                            isEditingCustomerLink = true
+                                            sqlUrlDraft = uiState.sqlConfig.endpointUrl
+                                            sqlTokenDraft = uiState.sqlConfig.authToken
+                                            isEditingSqlEndpoint = true
                                         },
                                         modifier = Modifier
                                             .minimumInteractiveComponentSize()
-                                            .testTag("dashboard_edit_link_button")
+                                            .testTag("dashboard_edit_sql_button")
                                     ) {
                                         Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Edit Link")
+                                        Text("Atur SQL")
                                     }
                                 }
                             }
 
-                            if (!isEditingCustomerLink) {
-                                val sheetUrl = uiState.config.displayDatabaseLink
-                                val scriptUrl = uiState.config.appsScriptUrl
-
+                            if (!isEditingSqlEndpoint) {
                                 DatabaseLinkReadOnlyBox(
-                                    label = "Link Google Sheets",
-                                    url = sheetUrl,
-                                    emptyText = "Belum ditautkan (aktif memakai file tetap ${uiState.customerDbFileName})",
+                                    label = "Endpoint SQL Online (admins, users, customers)",
+                                    url = uiState.sqlConfig.endpointUrl,
+                                    emptyText = "Belum dihubungkan ke server SQL eksternal. Gunakan 'Atur SQL' untuk menyambungkan URL LibSQL/Turso atau ekspor file .SQL.",
                                     onCopy = {
-                                        LocationAndIntentHelper.copyToClipboard(context, "Link Google Sheets", sheetUrl)
+                                        LocationAndIntentHelper.copyToClipboard(
+                                            context,
+                                            "Endpoint SQL Online",
+                                            uiState.sqlConfig.endpointUrl
+                                        )
                                     },
                                     onOpen = {
-                                        LocationAndIntentHelper.openUrlInBrowser(context, sheetUrl)
+                                        val normalized = uiState.sqlConfig.endpointUrl
+                                            .replaceFirst("libsql://", "https://", ignoreCase = true)
+                                        LocationAndIntentHelper.openUrlInBrowser(context, normalized)
                                     },
-                                    copyTag = "dashboard_copy_sheet_link_button",
-                                    openTag = "dashboard_open_sheet_link_button"
+                                    copyTag = "dashboard_copy_sql_url_button",
+                                    openTag = "dashboard_open_sql_url_button"
                                 )
-
-                                if (scriptUrl.isNotBlank()) {
-                                    DatabaseLinkReadOnlyBox(
-                                        label = "Link Apps Script (/exec)",
-                                        url = scriptUrl,
-                                        emptyText = "",
-                                        onCopy = {
-                                            LocationAndIntentHelper.copyToClipboard(context, "Link Apps Script", scriptUrl)
-                                        },
-                                        onOpen = {
-                                            LocationAndIntentHelper.openUrlInBrowser(context, scriptUrl)
-                                        },
-                                        copyTag = "dashboard_copy_script_link_button",
-                                        openTag = "dashboard_open_script_link_button"
-                                    )
-                                }
                             } else {
                                 OutlinedTextField(
-                                    value = sheetLinkDraft,
-                                    onValueChange = { sheetLinkDraft = it },
-                                    label = { Text("Link Google Sheets (https://docs.google.com/spreadsheets/d/...)") },
-                                    placeholder = { Text("https://docs.google.com/spreadsheets/d/...") },
+                                    value = sqlUrlDraft,
+                                    onValueChange = { sqlUrlDraft = it },
+                                    label = { Text("URL SQL Online (https://...turso.io atau libsql://...)") },
+                                    placeholder = { Text("https://ceko-p2tl.turso.io") },
                                     singleLine = true,
                                     trailingIcon = {
                                         IconButton(
@@ -711,44 +699,41 @@ fun AdminMenuScreen(
                                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                                 val clipText = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
                                                 if (!clipText.isNullOrBlank()) {
-                                                    sheetLinkDraft = clipText.trim()
+                                                    sqlUrlDraft = clipText.trim()
                                                 }
                                             },
                                             modifier = Modifier.minimumInteractiveComponentSize()
                                         ) {
-                                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Tempel link Google Sheets")
+                                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Tempel URL SQL Online")
                                         }
                                     },
                                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .testTag("dashboard_gsheet_url_input")
+                                        .testTag("dashboard_sql_url_input")
                                 )
 
                                 OutlinedTextField(
-                                    value = appsScriptDraft,
-                                    onValueChange = { appsScriptDraft = it },
-                                    label = { Text("Link Apps Script /exec (Opsional 2-Arah)") },
-                                    placeholder = { Text("https://script.google.com/macros/s/.../exec") },
+                                    value = sqlTokenDraft,
+                                    onValueChange = { sqlTokenDraft = it },
+                                    label = { Text("Auth Token SQL Online") },
                                     singleLine = true,
+                                    visualTransformation = if (showTokenPlain) VisualTransformation.None else PasswordVisualTransformation(),
                                     trailingIcon = {
                                         IconButton(
-                                            onClick = {
-                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                val clipText = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                                                if (!clipText.isNullOrBlank()) {
-                                                    appsScriptDraft = clipText.trim()
-                                                }
-                                            },
+                                            onClick = { showTokenPlain = !showTokenPlain },
                                             modifier = Modifier.minimumInteractiveComponentSize()
                                         ) {
-                                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Tempel link Apps Script")
+                                            Icon(
+                                                imageVector = if (showTokenPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = "Tampilkan / sembunyikan token"
+                                            )
                                         }
                                     },
                                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .testTag("dashboard_apps_script_url_input")
+                                        .testTag("dashboard_sql_token_input")
                                 )
 
                                 Row(
@@ -757,46 +742,46 @@ fun AdminMenuScreen(
                                 ) {
                                     OutlinedButton(
                                         onClick = {
-                                            isEditingCustomerLink = false
-                                            sheetLinkDraft = uiState.config.displayDatabaseLink
-                                            appsScriptDraft = uiState.config.appsScriptUrl
+                                            isEditingSqlEndpoint = false
+                                            sqlUrlDraft = uiState.sqlConfig.endpointUrl
+                                            sqlTokenDraft = uiState.sqlConfig.authToken
                                         },
                                         enabled = uiState.syncState !is SyncUiState.Loading,
                                         modifier = Modifier
                                             .weight(1f)
                                             .minimumInteractiveComponentSize()
-                                            .testTag("dashboard_cancel_link_button")
                                     ) {
                                         Text("Batal")
                                     }
                                     OutlinedButton(
                                         onClick = {
-                                            onUpdateDatabaseLinks(sheetLinkDraft, appsScriptDraft, false) {
-                                                isEditingCustomerLink = false
+                                            onUpdateSqlConfig(sqlUrlDraft, sqlTokenDraft, false) {
+                                                isEditingSqlEndpoint = false
                                             }
                                         },
                                         enabled = uiState.syncState !is SyncUiState.Loading,
                                         modifier = Modifier
                                             .weight(1f)
                                             .minimumInteractiveComponentSize()
-                                            .testTag("dashboard_save_link_only_button")
                                     ) {
-                                        Text("Simpan Link")
+                                        Text("Simpan")
                                     }
                                 }
 
                                 Button(
                                     onClick = {
-                                        onUpdateDatabaseLinks(sheetLinkDraft, appsScriptDraft, true) {
-                                            isEditingCustomerLink = false
+                                        onUpdateSqlConfig(sqlUrlDraft, sqlTokenDraft, true) {
+                                            isEditingSqlEndpoint = false
                                         }
                                     },
-                                    enabled = uiState.syncState !is SyncUiState.Loading &&
-                                        (sheetLinkDraft.isNotBlank() || appsScriptDraft.isNotBlank()),
+                                    enabled = uiState.isNetworkOnline &&
+                                        uiState.syncState !is SyncUiState.Loading &&
+                                        sqlUrlDraft.isNotBlank() &&
+                                        sqlTokenDraft.isNotBlank(),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .minimumInteractiveComponentSize()
-                                        .testTag("dashboard_gsheet_sync_button")
+                                        .testTag("dashboard_sql_sync_save_button")
                                 ) {
                                     if (uiState.syncState is SyncUiState.Loading) {
                                         CircularProgressIndicator(
@@ -809,7 +794,7 @@ fun AdminMenuScreen(
                                     } else {
                                         Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Simpan & Sinkronkan")
+                                        Text("Simpan & Sinkronkan ke SQL")
                                     }
                                 }
                             }
@@ -843,6 +828,7 @@ fun AdminMenuScreen(
                         )
                         Button(
                             onClick = onAddCustomer,
+                            enabled = uiState.isNetworkOnline,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -855,7 +841,7 @@ fun AdminMenuScreen(
                     }
                 }
 
-                if (dashboardSheetRows.isEmpty()) {
+                if (dashboardRows.isEmpty()) {
                     item {
                         Card(
                             shape = MaterialTheme.shapes.medium,
@@ -878,14 +864,14 @@ fun AdminMenuScreen(
                                 )
                                 Text(
                                     text = if (uiState.allCustomers.isEmpty()) {
-                                        "Belum ada baris pelanggan"
+                                        "Belum ada baris pelanggan TO"
                                     } else {
                                         "Tidak ada baris cocok dengan pencarian"
                                     },
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "Tambahkan baris baru, impor file .CSV, atau hubungkan Google Sheets Anda.",
+                                    text = "Tambahkan data TO baru, impor file .CSV, atau tarik data dari server Database SQL Online.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -894,13 +880,13 @@ fun AdminMenuScreen(
                     }
                 } else {
                     items(
-                        items = dashboardSheetRows,
+                        items = dashboardRows,
                         key = { "dash-row-${it.id}" }
                     ) { customer ->
-                        SheetRowAdminCard(
+                        CustomerAdminRowCard(
                             customer = customer,
                             isSaving = uiState.isSavingMutation,
-                            isWriteEnabled = uiState.config.isWriteEnabled,
+                            isOnline = uiState.isNetworkOnline,
                             onEdit = { onEditCustomer(customer) },
                             onQuickMarkInspectedToday = { onQuickMarkInspectedToday(customer) },
                             onDelete = { deleteCustomerTarget = customer }
@@ -908,7 +894,7 @@ fun AdminMenuScreen(
                     }
                 }
             } else {
-                // User Management Tools Tab
+                // User & Admin Management Tab
                 item {
                     Card(
                         shape = MaterialTheme.shapes.large,
@@ -921,18 +907,19 @@ fun AdminMenuScreen(
                         ) {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Text(
-                                    text = "Alat Manajemen User",
+                                    text = "Manajemen User & Admin Terdaftar",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "Tambahkan user baru, atur peran (Admin Penuh / Lihat Peta), nonaktifkan akses, atau reset kata sandi.",
+                                    text = "Undang email Google petugas atau Admin baru. Setiap akun terdaftar otomatis tercatat ke tabel SQL 'users' & 'admins'.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
 
                             Button(
-                                onClick = { showAddUserDialog = true },
+                                onClick = { showInviteUserDialog = true },
+                                enabled = uiState.isNetworkOnline,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .minimumInteractiveComponentSize()
@@ -940,202 +927,110 @@ fun AdminMenuScreen(
                             ) {
                                 Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Tambah User Baru")
+                                Text("Daftarkan / Undang User & Admin (Google)")
                             }
-
-                            if (uiState.config.isWriteEnabled) {
-                                OutlinedButton(
-                                    onClick = onSyncUsersToSheet,
-                                    enabled = !uiState.isSavingMutation,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("admin_sync_users_gsheet_button")
-                                ) {
-                                    if (uiState.isSavingMutation) {
-                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                    } else {
-                                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                    }
-                                    Text("Sinkronkan Akun ke GSheet")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Separate Account Database File (Admin Only)
-                item {
-                    Card(
-                        shape = MaterialTheme.shapes.large,
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.FolderShared,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column {
-                                        Text(
-                                            text = "File Database Akun (Khusus Admin)",
-                                            style = MaterialTheme.typography.titleSmall
-                                        )
-                                        Text(
-                                            text = "${uiState.accountDbFileName} • ${uiState.users.size} akun tersimpan",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = MaterialTheme.colorScheme.secondaryContainer
-                                ) {
-                                    Text(
-                                        text = "Admin Only",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-
-                            Text(
-                                text = "Database akun terpisah dari spreadsheet TO P2TL. Hanya Admin yang dapat mengedit, mengekspor/impor file akun, dan menghapus user.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 OutlinedButton(
-                                    onClick = { exportAccountLauncher.launch("ceko_accounts_database.csv") },
-                                    enabled = !uiState.isSavingMutation,
+                                    onClick = onSyncAllToSql,
+                                    enabled = uiState.isNetworkOnline && uiState.sqlConfig.isConfigured && !uiState.isSavingMutation,
                                     modifier = Modifier
                                         .weight(1f)
                                         .minimumInteractiveComponentSize()
-                                        .testTag("admin_export_accounts_button")
+                                        .testTag("admin_sync_users_sql_button")
+                                ) {
+                                    Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Sinkron ke SQL", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { exportSqlLauncher.launch(OnlineSqlRepository.SQL_DUMP_FILE_NAME) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("admin_export_sql_users_button")
                                 ) {
                                     Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Ekspor Akun", maxLines = 1)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        importAccountLauncher.launch(
-                                            arrayOf("text/csv", "text/comma-separated-values", "application/json", "text/plain")
-                                        )
-                                    },
-                                    enabled = !uiState.isSavingMutation,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("admin_import_accounts_button")
-                                ) {
-                                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Impor File", maxLines = 1)
+                                    Text("Ekspor .SQL", maxLines = 1)
                                 }
                             }
 
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                            OutlinedButton(
+                                onClick = { exportAccountLauncher.launch("ceko_accounts_database.csv") },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("admin_export_accounts_button")
                             ) {
-                                Text(
-                                    text = "Google Sheet Akun Terpisah",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                                TextButton(
-                                    onClick = { showAccountCloudConfig = !showAccountCloudConfig },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Text(if (showAccountCloudConfig) "Tutup" else "Atur")
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Ekspor Daftar User & Admin (.CSV)")
+                            }
+                        }
+                    }
+                }
+
+                // Pending Invites Card (if any)
+                if (uiState.pendingInvites.isNotEmpty()) {
+                    item {
+                        Card(
+                            shape = MaterialTheme.shapes.large,
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(
-                                        imageVector = if (showAccountCloudConfig) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                        contentDescription = null
+                                        imageVector = Icons.Rounded.MailOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Undangan Email Menunggu Login (${uiState.pendingInvites.size})",
+                                        style = MaterialTheme.typography.titleSmall
                                     )
                                 }
-                            }
-
-                            AnimatedVisibility(visible = showAccountCloudConfig) {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(
-                                        value = accountSheetUrlDraft,
-                                        onValueChange = { accountSheetUrlDraft = it },
-                                        label = { Text("URL Apps Script Akun Terpisah (/exec)") },
-                                        placeholder = { Text("https://script.google.com/macros/s/.../exec") },
-                                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                        singleLine = true,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("admin_account_sheet_url_input")
-                                    )
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                uiState.pendingInvites.forEach { inv ->
+                                    Surface(
+                                        shape = MaterialTheme.shapes.small,
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Button(
-                                            onClick = { onConnectAccountSheet(accountSheetUrlDraft) },
-                                            enabled = accountSheetUrlDraft.isNotBlank() && !uiState.isSavingMutation,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .minimumInteractiveComponentSize()
-                                                .testTag("admin_connect_account_sheet_button")
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                         ) {
-                                            Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Hubungkan", maxLines = 1)
-                                        }
-                                        OutlinedButton(
-                                            onClick = {
-                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                clipboard.setPrimaryClip(
-                                                    ClipData.newPlainText(
-                                                        "Apps Script Akun CEKO",
-                                                        GoogleSheetsRepository.ACCOUNT_APPS_SCRIPT_TEMPLATE
-                                                    )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = inv.fullName,
+                                                    style = MaterialTheme.typography.labelLarge
                                                 )
-                                            },
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .minimumInteractiveComponentSize()
-                                                .testTag("admin_copy_account_script_button")
-                                        ) {
-                                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Salin Script", maxLines = 1)
+                                                Text(
+                                                    text = "${inv.email} • ${inv.resolvedRole().shortLabel}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onRevokeInvite(inv) },
+                                                modifier = Modifier.minimumInteractiveComponentSize()
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DeleteOutline,
+                                                    contentDescription = "Batalkan undangan ${inv.email}",
+                                                    tint = MaterialTheme.colorScheme.error
+                                                )
+                                            }
                                         }
-                                    }
-                                    if (uiState.accountDbConfig.lastSyncEpochMs > 0L) {
-                                        Text(
-                                            text = "Sinkron sheet akun: ${LocationAndIntentHelper.formatTimestamp(uiState.accountDbConfig.lastSyncEpochMs)}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
                                     }
                                 }
                             }
@@ -1149,7 +1044,7 @@ fun AdminMenuScreen(
                         OutlinedTextField(
                             value = userSearchQuery,
                             onValueChange = { userSearchQuery = it },
-                            placeholder = { Text("Cari nama atau username…") },
+                            placeholder = { Text("Cari nama atau handle user…") },
                             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
@@ -1171,18 +1066,20 @@ fun AdminMenuScreen(
                     }
                 }
 
-                // User Account List
+                // Registered User & Admin List
                 items(
                     items = filteredUsers,
                     key = { it.id }
                 ) { user ->
                     val isSelf = user.id == uiState.currentUser?.id
+                    val isOnline = uiState.onlineUserIds.contains(user.id)
                     UserAccountCard(
                         user = user,
                         isSelf = isSelf,
+                        isOnline = isOnline,
+                        isNetworkOnline = uiState.isNetworkOnline,
                         onToggleActive = { onToggleUserActive(user) },
                         onEditUser = { editUserTarget = user },
-                        onResetPassword = { resetPasswordTarget = user },
                         onDelete = { deleteUserTarget = user }
                     )
                 }
@@ -1190,12 +1087,13 @@ fun AdminMenuScreen(
         }
     }
 
-    if (showAddUserDialog) {
-        AddUserDialog(
-            onDismiss = { showAddUserDialog = false },
-            onCreate = { fullName, username, password, role ->
-                onCreateUser(fullName, username, password, role) {
-                    showAddUserDialog = false
+    if (showInviteUserDialog) {
+        InviteGoogleUserDialog(
+            isSaving = uiState.isSavingMutation,
+            onDismiss = { showInviteUserDialog = false },
+            onInvite = { email, fullName, role ->
+                onInviteMember(email, fullName, role) {
+                    showInviteUserDialog = false
                 }
             }
         )
@@ -1213,37 +1111,11 @@ fun AdminMenuScreen(
         )
     }
 
-    resetPasswordTarget?.let { target ->
-        ResetPasswordDialog(
-            title = "Reset Password @${target.username}",
-            requireOldPassword = false,
-            onDismiss = { resetPasswordTarget = null },
-            onConfirm = { _, newPass ->
-                onResetUserPassword(target, newPass) {
-                    resetPasswordTarget = null
-                }
-            }
-        )
-    }
-
-    if (showChangeOwnPasswordDialog) {
-        ResetPasswordDialog(
-            title = "Ganti Password Admin",
-            requireOldPassword = true,
-            onDismiss = { showChangeOwnPasswordDialog = false },
-            onConfirm = { oldPass, newPass ->
-                onChangeOwnPassword(oldPass, newPass) {
-                    showChangeOwnPasswordDialog = false
-                }
-            }
-        )
-    }
-
     deleteUserTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteUserTarget = null },
             title = { Text("Hapus User?") },
-            text = { Text("Akun '${target.fullName}' (@${target.username}) akan dihapus dan tidak dapat masuk lagi.") },
+            text = { Text("Akun '${target.fullName}' (@${target.username}) akan dihapus dari Database Online & tabel SQL.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -1266,12 +1138,12 @@ fun AdminMenuScreen(
     deleteCustomerTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteCustomerTarget = null },
-            title = { Text("Hapus Baris Data?") },
+            title = { Text("Hapus Data TO?") },
             text = {
                 Text(
                     "Data '${target.name}'" +
                         (if (target.idPelanggan.isNotBlank()) " (IDPEL ${target.idPelanggan})" else "") +
-                        " akan dihapus dari database spreadsheet."
+                        " akan dihapus dari Database Online & tabel SQL."
                 )
             },
             confirmButton = {
@@ -1296,10 +1168,10 @@ fun AdminMenuScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SheetRowAdminCard(
+private fun CustomerAdminRowCard(
     customer: Customer,
     isSaving: Boolean,
-    isWriteEnabled: Boolean,
+    isOnline: Boolean,
     onEdit: () -> Unit,
     onQuickMarkInspectedToday: () -> Unit,
     onDelete: () -> Unit
@@ -1384,7 +1256,7 @@ private fun SheetRowAdminCard(
             ) {
                 TextButton(
                     onClick = onQuickMarkInspectedToday,
-                    enabled = !isSaving,
+                    enabled = isOnline && !isSaving,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .testTag("dashboard_row_inspect_${customer.id}")
@@ -1397,18 +1269,18 @@ private fun SheetRowAdminCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
                         onClick = onEdit,
-                        enabled = !isSaving,
+                        enabled = isOnline && !isSaving,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("dashboard_row_edit_${customer.id}")
                     ) {
                         Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (isWriteEnabled) "Update GSheet" else "Edit", style = MaterialTheme.typography.labelMedium)
+                        Text("Edit", style = MaterialTheme.typography.labelMedium)
                     }
                     IconButton(
                         onClick = onDelete,
-                        enabled = !isSaving,
+                        enabled = isOnline && !isSaving,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("dashboard_row_delete_${customer.id}")
@@ -1506,9 +1378,10 @@ private fun AdminStatCard(
 private fun UserAccountCard(
     user: UserAccount,
     isSelf: Boolean,
+    isOnline: Boolean,
+    isNetworkOnline: Boolean,
     onToggleActive: () -> Unit,
     onEditUser: () -> Unit,
-    onResetPassword: () -> Unit,
     onDelete: () -> Unit
 ) {
     val isAdminRole = user.role == UserRole.ADMIN
@@ -1556,15 +1429,17 @@ private fun UserAccountCard(
                         }
                     }
                     Text(
-                        text = "@${user.username}" + if (!user.isActive) " • Nonaktif" else "",
+                        text = "@${user.username}" +
+                            (if (isOnline) " • Online" else " • Offline") +
+                            (if (!user.isActive) " • Nonaktif" else ""),
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (isOnline) Color(0xFF16A34A) else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
                 Switch(
                     checked = user.isActive,
-                    enabled = !isSelf,
+                    enabled = isNetworkOnline && !isSelf,
                     onCheckedChange = { onToggleActive() },
                     modifier = Modifier.testTag("user_active_switch_${user.username}")
                 )
@@ -1580,24 +1455,18 @@ private fun UserAccountCard(
                 ) {
                     TextButton(
                         onClick = onEditUser,
+                        enabled = isNetworkOnline,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("user_edit_button_${user.username}")
                     ) {
                         Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Edit")
-                    }
-                    TextButton(
-                        onClick = onResetPassword,
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Password")
+                        Text("Edit / Promosi")
                     }
                     IconButton(
                         onClick = onDelete,
+                        enabled = isNetworkOnline,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("user_delete_button_${user.username}")
@@ -1664,7 +1533,7 @@ private fun EditUserDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
-                    text = "Hak Akses",
+                    text = "Hak Akses (Tersinkron ke Tabel SQL admins/users)",
                     style = MaterialTheme.typography.labelLarge
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1703,21 +1572,25 @@ private fun EditUserDialog(
 }
 
 @Composable
-private fun AddUserDialog(
+private fun InviteGoogleUserDialog(
+    isSaving: Boolean,
     onDismiss: () -> Unit,
-    onCreate: (fullName: String, username: String, password: String, role: UserRole) -> Unit
+    onInvite: (email: String, fullName: String, role: UserRole) -> Unit
 ) {
     var fullName by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var passwordVisible by remember { mutableStateOf(false) }
+    var email by remember { mutableStateOf("") }
     var selectedRole by remember { mutableStateOf(UserRole.VIEWER) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Tambah User Baru") },
+        title = { Text("Undang User / Admin (Google)") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Saat pengguna masuk dengan akun Google tersebut, sistem otomatis mendaftarkannya ke Database Online & SQL.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 OutlinedTextField(
                     value = fullName,
                     onValueChange = { fullName = it },
@@ -1725,137 +1598,52 @@ private fun AddUserDialog(
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("add_user_fullname_input")
+                        .testTag("invite_user_fullname_input")
                 )
                 OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("Username") },
-                    placeholder = { Text("contoh: petugas_lapangan") },
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text("Alamat Email Google") },
+                    placeholder = { Text("petugas@gmail.com") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("add_user_username_input")
+                        .testTag("invite_user_email_input")
                 )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("Password (min. 6 karakter)") },
-                    trailingIcon = {
-                        IconButton(
-                            onClick = { passwordVisible = !passwordVisible },
-                            modifier = Modifier.minimumInteractiveComponentSize()
-                        ) {
-                            Icon(
-                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = "Tampilkan password"
-                            )
-                        }
-                    },
-                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("add_user_password_input")
-                )
-
                 Text(
-                    text = "Hak Akses",
+                    text = "Peran Awal",
                     style = MaterialTheme.typography.labelLarge
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = selectedRole == UserRole.VIEWER,
                         onClick = { selectedRole = UserRole.VIEWER },
-                        label = { Text("Lihat Peta") },
+                        label = { Text("Petugas (Peta)") },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.primary,
                             selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        modifier = Modifier.testTag("role_chip_viewer")
+                        )
                     )
                     FilterChip(
                         selected = selectedRole == UserRole.ADMIN,
                         onClick = { selectedRole = UserRole.ADMIN },
-                        label = { Text("Admin Penuh") },
+                        label = { Text("Admin") },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.secondary,
                             selectedLabelColor = MaterialTheme.colorScheme.onSecondary
-                        ),
-                        modifier = Modifier.testTag("role_chip_admin")
+                        )
                     )
                 }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onCreate(fullName, username, password, selectedRole) },
-                modifier = Modifier.testTag("add_user_confirm_button")
+                enabled = !isSaving && fullName.isNotBlank() && email.isNotBlank(),
+                onClick = { onInvite(email, fullName, selectedRole) },
+                modifier = Modifier.testTag("invite_user_confirm_button")
             ) {
-                Text("Simpan User")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Batal")
-            }
-        }
-    )
-}
-
-@Composable
-private fun ResetPasswordDialog(
-    title: String,
-    requireOldPassword: Boolean,
-    onDismiss: () -> Unit,
-    onConfirm: (oldPassword: String, newPassword: String) -> Unit
-) {
-    var oldPass by remember { mutableStateOf("") }
-    var newPass by remember { mutableStateOf("") }
-    var showPass by remember { mutableStateOf(false) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (requireOldPassword) {
-                    OutlinedTextField(
-                        value = oldPass,
-                        onValueChange = { oldPass = it },
-                        label = { Text("Password Lama") },
-                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                OutlinedTextField(
-                    value = newPass,
-                    onValueChange = { newPass = it },
-                    label = { Text("Password Baru (min. 6 karakter)") },
-                    trailingIcon = {
-                        IconButton(
-                            onClick = { showPass = !showPass },
-                            modifier = Modifier.minimumInteractiveComponentSize()
-                        ) {
-                            Icon(
-                                imageVector = if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = "Tampilkan password"
-                            )
-                        }
-                    },
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(onClick = { onConfirm(oldPass, newPass) }) {
-                Text("Simpan")
+                Text("Kirim Undangan")
             }
         },
         dismissButton = {
