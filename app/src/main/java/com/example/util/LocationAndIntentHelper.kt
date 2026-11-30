@@ -175,4 +175,37 @@ object LocationAndIntentHelper {
         clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
         Toast.makeText(context, "$label disalin ke clipboard", Toast.LENGTH_SHORT).show()
     }
+
+    fun openUrlInBrowser(context: Context, url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("https://", ignoreCase = true)) {
+            Toast.makeText(context, "Link database HTTPS belum tersedia.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, "Tidak dapat membuka tautan database.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun shareCsvFile(context: Context, fileUri: Uri, fileName: String) {
+        runCatching {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_STREAM, fileUri)
+                putExtra(Intent.EXTRA_SUBJECT, fileName)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Buka atau Bagikan $fileName").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        }.onFailure {
+            Toast.makeText(context, "Tidak dapat membuka atau membagikan file CSV.", Toast.LENGTH_SHORT).show()
+        }
+    }
 }

@@ -4,15 +4,18 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.FirestoreDatabaseRepository
+import com.example.data.firebase.FirestoreWorkspace
+import com.example.data.firebase.FirestoreWorkspaceInvite
+import com.example.data.firebase.WorkspaceBootstrapResult
 import com.example.data.gsheet.CsvParser
 import com.example.data.gsheet.GoogleSheetUrlParser
 import com.example.data.gsheet.GoogleSheetsRepository
 import com.example.data.local.AccountDatabaseConfig
 import com.example.data.local.AccountDatabaseFileStore
-import com.example.data.local.AuthPreferencesStore
 import com.example.data.local.ChatCommunityStore
+import com.example.data.local.CustomerDatabaseFileStore
 import com.example.data.local.SheetPreferencesStore
-import com.example.model.AuthSession
 import com.example.model.ChatCommunityState
 import com.example.model.ChatMessage
 import com.example.model.ConnectionMode
@@ -25,15 +28,25 @@ import com.example.model.UserAccount
 import com.example.model.UserRole
 import com.example.util.ImageStorageHelper
 import com.example.util.LocationAndIntentHelper
-import com.example.util.PasswordHasher
 import com.example.util.ToNotificationHelper
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -52,12 +65,16 @@ sealed interface SyncUiState {
 
 data class CustomerUiState(
     val isAuthInitialized: Boolean = false,
+    val pendingWorkspaceApproval: WorkspaceBootstrapResult.PendingAccess? = null,
+    val activeWorkspaceId: String = "",
     val currentUser: UserAccount? = null,
     val hasAnyAdmin: Boolean = false,
     val users: List<UserAccount> = emptyList(),
+    val pendingInvites: List<FirestoreWorkspaceInvite> = emptyList(),
     val onlineUserIds: Set<String> = emptySet(),
     val accountDbConfig: AccountDatabaseConfig = AccountDatabaseConfig(),
     val accountDbFileName: String = AccountDatabaseFileStore.ACCOUNT_DB_FILE_NAME,
+    val customerDbFileName: String = CustomerDatabaseFileStore.CUSTOMER_DB_FILE_NAME,
     val chatMessages: List<ChatMessage> = emptyList(),
     val chatConfig: ChatCommunityState = ChatCommunityState(),
     val toNotifications: List<ToNotificationEvent> = emptyList(),
@@ -97,7 +114,7 @@ private data class FilterCriteria(
 
 private data class TransientUiState(
     val isAuthInitialized: Boolean = false,
-    val inMemorySessionUserId: String? = null,
+    val pendingWorkspaceApproval: WorkspaceBootstrapResult.PendingAccess? = null,
     val presenceNowMs: Long = System.currentTimeMillis(),
     val authError: String? = null,
     val isAuthLoading: Boolean = false,
@@ -108,26 +125,28 @@ private data class TransientUiState(
     val snackbarMessage: String? = null
 )
 
-private data class AuthSnapshot(
-    val users: List<UserAccount>,
-    val accountConfig: AccountDatabaseConfig,
-    val persistedSession: AuthSession?
+private data class FirestoreWorkspaceBundle(
+    val workspace: FirestoreWorkspace? = null,
+    val members: List<UserAccount> = emptyList(),
+    val customers: List<Customer> = emptyList(),
+    val chatMessages: List<ChatMessage> = emptyList(),
+    val invites: List<FirestoreWorkspaceInvite> = emptyList()
 )
 
-private data class ChatSnapshot(
-    val messages: List<ChatMessage>,
-    val chatConfig: ChatCommunityState,
-    val notifications: List<ToNotificationEvent>
-)
+@OptIn(ExperimentalCoroutinesApi::class)
+class CustomerViewModel(
+    application: Application,
+    private val firestoreRepo: FirestoreDatabaseRepository,
+    private val authenticatedUid: String
+) : AndroidViewModel(application) {
 
-class CustomerViewModel(application: Application) : AndroidViewModel(application) {
-
-    private val repository = GoogleSheetsRepository(application.applicationContext)
+    private val gsheetRepo = GoogleSheetsRepository(application.applicationContext)
     private val store = SheetPreferencesStore(application.applicationContext)
-    private val authStore = AuthPreferencesStore(application.applicationContext)
     private val accountDbStore = AccountDatabaseFileStore(application.applicationContext)
+    private val customerDbFileStore = CustomerDatabaseFileStore(application.applicationContext)
     private val chatStore = ChatCommunityStore(application.applicationContext)
 
+    private val bootstrapState = MutableStateFlow<WorkspaceBootstrapResult.Ready?>(null)
     private val filterCriteria = MutableStateFlow(
         FilterCriteria(
             searchQuery = "",
@@ -138,21 +157,56 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
     )
     private val transientState = MutableStateFlow(TransientUiState())
 
-    private val authCombinedFlow = combine(
-        accountDbStore.accountsFlow,
-        accountDbStore.accountConfigFlow,
-        authStore.sessionFlow
-    ) { users, accountConfig, session ->
-        AuthSnapshot(users = users, accountConfig = accountConfig, persistedSession = session)
+    private var hasCompletedInitialCustomerSeedCheck = false
+    private var lastSyncedMemberSet: Set<String> = emptySet()
+    private var lastObservedCustomerIds: Set<String> = emptySet()
+    private var hasObservedFirstCustomerSnapshot = false
+    private var lastNotifiedRemoteBatchAtMs: Long = 0L
+
+    private fun <T> Flow<T>.unwrapFirestoreErrors(fallback: T): Flow<T> = catch { error ->
+        val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (firestoreError == null && error is CancellationException) throw error
+        val rootError = firestoreError ?: error
+        val msg = rootError.localizedMessage ?: rootError.message ?: "Gagal membaca data Cloud Firestore."
+        transientState.update { it.copy(syncState = SyncUiState.Error(msg)) }
+        emit(fallback)
     }
 
-    private val chatCombinedFlow = combine(
-        chatStore.messagesFlow,
-        chatStore.chatConfigFlow,
-        chatStore.notificationsFlow
-    ) { messages, chatConfig, notifications ->
-        ChatSnapshot(messages = messages, chatConfig = chatConfig, notifications = notifications)
-    }
+    private val workspaceBundleFlow: Flow<FirestoreWorkspaceBundle> = bootstrapState
+        .flatMapLatest { ready ->
+            if (ready == null) {
+                flowOf(FirestoreWorkspaceBundle())
+            } else {
+                val wsId = ready.workspaceId
+                val invitesFlow: Flow<List<FirestoreWorkspaceInvite>> =
+                    if (ready.role == UserRole.ADMIN) {
+                        firestoreRepo.observeMyInvites().unwrapFirestoreErrors(emptyList())
+                    } else {
+                        flowOf(emptyList())
+                    }
+
+                combine(
+                    firestoreRepo.observeWorkspace(wsId).unwrapFirestoreErrors(null),
+                    firestoreRepo.observeMembers(wsId).unwrapFirestoreErrors(emptyList()),
+                    firestoreRepo.observeCustomers(wsId).unwrapFirestoreErrors(emptyList()),
+                    firestoreRepo.observeChatMessages(wsId).unwrapFirestoreErrors(emptyList()),
+                    invitesFlow
+                ) { ws, members, customers, messages, invites ->
+                    FirestoreWorkspaceBundle(
+                        workspace = ws,
+                        members = members,
+                        customers = customers,
+                        chatMessages = messages,
+                        invites = invites
+                    )
+                }
+            }
+        }
+        .onEach { bundle ->
+            handleWorkspaceBundleEffects(bundle)
+        }
 
     private val uiInputsFlow = combine(
         filterCriteria,
@@ -162,20 +216,41 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
     }
 
     val uiState: StateFlow<CustomerUiState> = combine(
-        authCombinedFlow,
-        chatCombinedFlow,
+        bootstrapState,
+        workspaceBundleFlow,
+        chatStore.notificationsFlow,
         store.sheetConfigFlow,
-        store.cachedCustomersFlow,
         uiInputsFlow
-    ) { authSnap, chatSnap, config, customers, (filters, transient) ->
-        val activeUserId = transient.inMemorySessionUserId ?: authSnap.persistedSession?.userId
-        val currentUser = authSnap.users.find { it.id == activeUserId && it.isActive }
-        val hasAnyAdmin = authSnap.users.any { it.role == UserRole.ADMIN && it.isActive }
+    ) { ready, bundle, notifications, localConfig, (filters, transient) ->
+        val ws = bundle.workspace
+        val members = bundle.members
+        val fbUser = Firebase.auth.currentUser
+        val currentMember = members.find { it.id == authenticatedUid }
+        val currentUser = when {
+            ready == null -> null
+            currentMember != null -> currentMember
+            else -> UserAccount(
+                id = authenticatedUid,
+                fullName = fbUser?.displayName?.takeIf { it.isNotBlank() }
+                    ?: fbUser?.email?.substringBefore("@")
+                    ?: "Pengguna CEKO",
+                username = fbUser?.email?.substringBefore("@") ?: authenticatedUid.take(8),
+                passwordHash = "",
+                role = ready.role,
+                isActive = true,
+                profilePhotoUri = fbUser?.photoUrl?.toString().orEmpty(),
+                lastSeenEpochMs = transient.presenceNowMs
+            )
+        }
+
         val nowMs = transient.presenceNowMs
-        val onlineIds = authSnap.users
-            .filter { it.isActive && (it.id == currentUser?.id || it.isOnline(nowMs)) }
+        val onlineIds = members
+            .filter { it.isActive && (it.id == authenticatedUid || it.isOnline(nowMs)) }
             .map { it.id }
             .toSet()
+
+        val resolvedConfig = mergeWorkspaceIntoSheetConfig(localConfig, ws, bundle.customers)
+        val customers = bundle.customers
 
         val categories = buildList {
             add("Semua")
@@ -207,8 +282,7 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
                 c.subDlpd.lowercase().contains(query) ||
                 c.tanggalTerakhirDiperiksa.lowercase().contains(query) ||
                 c.phone.lowercase().contains(query) ||
-                c.notes.lowercase().contains(query) ||
-                c.extraFields.values.any { it.lowercase().contains(query) }
+                c.notes.lowercase().contains(query)
             matchesCategory && matchesQuery
         }.let { list ->
             when (filters.sortOption) {
@@ -243,18 +317,22 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
 
         CustomerUiState(
             isAuthInitialized = transient.isAuthInitialized,
+            pendingWorkspaceApproval = transient.pendingWorkspaceApproval,
+            activeWorkspaceId = ready?.workspaceId.orEmpty(),
             currentUser = currentUser,
-            hasAnyAdmin = hasAnyAdmin,
-            users = authSnap.users,
+            hasAnyAdmin = members.any { it.role == UserRole.ADMIN && it.isActive } || ready?.role == UserRole.ADMIN,
+            users = members,
+            pendingInvites = bundle.invites,
             onlineUserIds = onlineIds,
-            accountDbConfig = authSnap.accountConfig,
+            accountDbConfig = accountDbStore.accountConfigFlow.value,
             accountDbFileName = AccountDatabaseFileStore.ACCOUNT_DB_FILE_NAME,
-            chatMessages = chatSnap.messages,
-            chatConfig = chatSnap.chatConfig,
-            toNotifications = chatSnap.notifications,
+            customerDbFileName = CustomerDatabaseFileStore.CUSTOMER_DB_FILE_NAME,
+            chatMessages = bundle.chatMessages,
+            chatConfig = ws?.toChatCommunityState() ?: ChatCommunityState(),
+            toNotifications = notifications,
             authError = transient.authError,
             isAuthLoading = transient.isAuthLoading,
-            config = config,
+            config = resolvedConfig,
             allCustomers = customers,
             filteredCustomers = filtered,
             categories = categories,
@@ -276,386 +354,305 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
 
     init {
         ToNotificationHelper.ensureChannel(application.applicationContext)
-        viewModelScope.launch {
-            val legacyUsers = authStore.usersFlow.first()
-            if (legacyUsers.isNotEmpty()) {
-                accountDbStore.migrateFromLegacyIfNeeded(legacyUsers)
-                authStore.saveUsers(emptyList())
-            }
-            val session = authStore.sessionFlow.first()
-            if (session != null) {
-                touchUserPresence(session.userId, System.currentTimeMillis())
-            }
-            transientState.update { it.copy(isAuthInitialized = true) }
-            if (LocationAndIntentHelper.hasLocationPermission(getApplication())) {
-                refreshUserLocation()
-            }
-        }
-        startRealtimePollingLoop()
+        refreshWorkspaceBootstrap()
+        startPresenceAndSheetSyncLoop()
     }
 
-    // --- Authentication & Role-Based Access Control ---
-
-    fun registerFirstAdmin(
-        fullName: String,
-        username: String,
-        password: String,
-        confirmPassword: String
-    ) {
-        val cleanName = fullName.trim()
-        val cleanUser = username.trim()
-        if (cleanName.isBlank()) {
-            transientState.update { it.copy(authError = "Nama lengkap wajib diisi.") }
-            return
-        }
-        if (!USERNAME_REGEX.matches(cleanUser)) {
-            transientState.update {
-                it.copy(authError = "Username minimal 3 karakter (huruf, angka, titik, atau underscore).")
-            }
-            return
-        }
-        if (password.length < 6) {
-            transientState.update { it.copy(authError = "Password minimal 6 karakter.") }
-            return
-        }
-        if (password != confirmPassword) {
-            transientState.update { it.copy(authError = "Konfirmasi password tidak cocok.") }
-            return
-        }
-
+    fun refreshWorkspaceBootstrap() {
         viewModelScope.launch {
             transientState.update { it.copy(isAuthLoading = true, authError = null) }
-            val existingUsers = accountDbStore.accountsFlow.first()
-            if (existingUsers.any { it.role == UserRole.ADMIN && it.isActive }) {
-                transientState.update {
-                    it.copy(
-                        isAuthLoading = false,
-                        authError = "Akun Admin sudah terdaftar. Silakan masuk menggunakan form login."
-                    )
-                }
-                return@launch
-            }
+            customerDbFileStore.ensureDatabaseFileExistsSync()
 
-            val hash = withContext(Dispatchers.Default) { PasswordHasher.hashPassword(password) }
-            val adminUser = UserAccount(
-                id = "usr-admin-${System.currentTimeMillis()}",
-                fullName = cleanName,
-                username = cleanUser,
-                passwordHash = hash,
-                role = UserRole.ADMIN,
-                isActive = true
-            )
-            val merged = existingUsers.filterNot { it.username.equals(cleanUser, ignoreCase = true) } + adminUser
-            accountDbStore.saveAccounts(merged)
-            authStore.saveSession(AuthSession(userId = adminUser.id, rememberMe = true))
-            transientState.update {
-                it.copy(
-                    isAuthLoading = false,
-                    inMemorySessionUserId = adminUser.id,
-                    authError = null,
-                    snackbarMessage = "Akun Admin '${adminUser.fullName}' berhasil disimpan di file database akun."
-                )
-            }
-        }
-    }
-
-    fun login(username: String, password: String, rememberMe: Boolean) {
-        val cleanUser = username.trim()
-        if (cleanUser.isBlank() || password.isBlank()) {
-            transientState.update { it.copy(authError = "Username dan password wajib diisi.") }
-            return
-        }
-
-        viewModelScope.launch {
-            transientState.update { it.copy(isAuthLoading = true, authError = null) }
-
-            // Refresh users from standalone Account Apps Script (preferred) or shared sheet Apps Script
-            val currentConfig = store.sheetConfigFlow.first()
-            val accountConfig = accountDbStore.accountConfigFlow.first()
-            val accountScriptUrl = accountConfig.accountAppsScriptUrl.ifBlank {
-                if (currentConfig.isWriteEnabled) currentConfig.appsScriptUrl else ""
-            }
-            var users = accountDbStore.accountsFlow.first()
-            if (accountScriptUrl.isNotBlank()) {
-                repository.fetchUsersFromAppsScript(accountScriptUrl).onSuccess { remoteUsers ->
-                    if (remoteUsers.isNotEmpty()) {
-                        users = mergeRemoteAndLocalUsers(users, remoteUsers)
-                        accountDbStore.saveAccounts(users)
+            firestoreRepo.ensureUserSession().fold(
+                onSuccess = { res ->
+                    when (res) {
+                        is WorkspaceBootstrapResult.Ready -> {
+                            bootstrapState.value = res
+                            transientState.update {
+                                it.copy(
+                                    isAuthInitialized = true,
+                                    isAuthLoading = false,
+                                    pendingWorkspaceApproval = null
+                                )
+                            }
+                            if (LocationAndIntentHelper.hasLocationPermission(getApplication())) {
+                                refreshUserLocation()
+                            }
+                        }
+                        is WorkspaceBootstrapResult.PendingAccess -> {
+                            bootstrapState.value = null
+                            transientState.update {
+                                it.copy(
+                                    isAuthInitialized = true,
+                                    isAuthLoading = false,
+                                    pendingWorkspaceApproval = res
+                                )
+                            }
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    transientState.update {
+                        it.copy(
+                            isAuthInitialized = true,
+                            isAuthLoading = false,
+                            authError = err.localizedMessage ?: "Gagal menyiapkan sesi Cloud Firestore."
+                        )
                     }
                 }
-            }
-
-            val matched = users.find { it.username.equals(cleanUser, ignoreCase = true) }
-            if (matched == null) {
-                transientState.update {
-                    it.copy(isAuthLoading = false, authError = "Username atau password salah.")
-                }
-                return@launch
-            }
-            if (!matched.isActive) {
-                transientState.update {
-                    it.copy(isAuthLoading = false, authError = "Akun ini sedang dinonaktifkan oleh Admin.")
-                }
-                return@launch
-            }
-
-            val valid = withContext(Dispatchers.Default) {
-                PasswordHasher.verifyPassword(password, matched.passwordHash)
-            }
-            if (!valid) {
-                transientState.update {
-                    it.copy(isAuthLoading = false, authError = "Username atau password salah.")
-                }
-                return@launch
-            }
-
-            val now = System.currentTimeMillis()
-            val updatedUsers = users.map {
-                if (it.id == matched.id) it.copy(lastSeenEpochMs = now) else it
-            }
-            accountDbStore.saveAccounts(updatedUsers)
-            if (accountScriptUrl.isNotBlank()) {
-                repository.sendUserHeartbeat(accountScriptUrl, matched.id, matched.username, now)
-            }
-
-            if (rememberMe) {
-                authStore.saveSession(AuthSession(userId = matched.id, rememberMe = true))
-            } else {
-                authStore.saveSession(null)
-            }
-            transientState.update {
-                it.copy(
-                    isAuthLoading = false,
-                    inMemorySessionUserId = matched.id,
-                    presenceNowMs = now,
-                    authError = null,
-                    snackbarMessage = "Selamat datang, ${matched.fullName} (${matched.role.shortLabel})."
-                )
-            }
+            )
         }
     }
 
-    fun connectServerFromLogin(appsScriptUrl: String) {
-        val parsed = GoogleSheetUrlParser.parseInput(appsScriptUrl)
-        if (parsed.isFailure) {
-            transientState.update {
-                it.copy(authError = parsed.exceptionOrNull()?.message ?: "URL Apps Script tidak valid.")
-            }
-            return
-        }
-        val config = parsed.getOrThrow()
-        if (config.mode != ConnectionMode.APPS_SCRIPT) {
-            transientState.update {
-                it.copy(authError = "Untuk sinkronisasi login antar perangkat, gunakan URL Google Apps Script (/exec).")
-            }
-            return
-        }
-
+    fun createPersonalWorkspace() {
         viewModelScope.launch {
             transientState.update { it.copy(isAuthLoading = true, authError = null) }
-            val usersResult = repository.fetchUsersFromAppsScript(config.appsScriptUrl)
-            val syncResult = repository.syncFromSheet(config)
-
-            if (usersResult.isFailure && syncResult.isFailure) {
-                transientState.update {
-                    it.copy(
-                        isAuthLoading = false,
-                        authError = usersResult.exceptionOrNull()?.message ?: "Gagal terhubung ke server Apps Script."
-                    )
-                }
-                return@launch
-            }
-
-            usersResult.onSuccess { remoteUsers ->
-                if (remoteUsers.isNotEmpty()) {
-                    val localUsers = accountDbStore.accountsFlow.first()
-                    accountDbStore.saveAccounts(mergeRemoteAndLocalUsers(localUsers, remoteUsers))
-                    accountDbStore.saveAccountConfig(
-                        accountDbStore.accountConfigFlow.first().copy(
-                            accountAppsScriptUrl = config.appsScriptUrl,
-                            lastSyncEpochMs = System.currentTimeMillis()
+            firestoreRepo.createPersonalWorkspace().fold(
+                onSuccess = { ready ->
+                    bootstrapState.value = ready
+                    transientState.update {
+                        it.copy(
+                            isAuthInitialized = true,
+                            isAuthLoading = false,
+                            pendingWorkspaceApproval = null,
+                            snackbarMessage = "Workspace Cloud Firestore pribadi Anda siap digunakan."
                         )
-                    )
+                    }
+                },
+                onFailure = { err ->
+                    transientState.update {
+                        it.copy(
+                            isAuthLoading = false,
+                            authError = err.localizedMessage ?: "Gagal membuat workspace Firestore."
+                        )
+                    }
                 }
-            }
-            syncResult.onSuccess { res ->
-                val hasAccountHeadersOnly = res.diagnostics.detectedHeaders.any {
-                    it.equals("passwordHash", ignoreCase = true) || it.equals("username", ignoreCase = true)
-                }
-                if (!hasAccountHeadersOnly && res.customers.isNotEmpty()) {
-                    store.saveSyncSnapshot(
-                        config.copy(
-                            lastSyncEpochMs = System.currentTimeMillis(),
-                            diagnostics = res.diagnostics
-                        ),
-                        res.customers
-                    )
-                }
-            }
-            transientState.update {
-                it.copy(
-                    isAuthLoading = false,
-                    authError = null,
-                    snackbarMessage = "File database akun terhubung. Silakan masuk dengan akun Anda."
-                )
-            }
+            )
         }
     }
 
-    fun logout() {
-        val current = uiState.value.currentUser
-        viewModelScope.launch {
-            if (current != null) {
-                touchUserPresence(current.id, 0L)
-            }
-            authStore.saveSession(null)
-            transientState.update {
-                it.copy(
-                    inMemorySessionUserId = null,
-                    selectedCustomer = null,
-                    focusedMapCustomerId = null,
-                    authError = null,
-                    snackbarMessage = "Anda telah keluar dari aplikasi."
+    private suspend fun handleWorkspaceBundleEffects(bundle: FirestoreWorkspaceBundle) {
+        val ready = bootstrapState.value ?: return
+        val ws = bundle.workspace ?: return
+        val wsId = ws.id
+
+        // 1. Seed Firestore once from fixed bundled/cached CSV if Firestore is empty and user is Admin
+        if (!hasCompletedInitialCustomerSeedCheck && bundle.customers.isEmpty() && ready.role == UserRole.ADMIN) {
+            hasCompletedInitialCustomerSeedCheck = true
+            val cached = store.cachedCustomersFlow.first()
+            val seedCustomers = if (cached.isNotEmpty()) cached else customerDbFileStore.readCustomersFromFile()
+            if (seedCustomers.isNotEmpty()) {
+                firestoreRepo.batchUpsertCustomers(
+                    workspaceId = wsId,
+                    ownerId = ws.ownerId.ifBlank { authenticatedUid },
+                    memberUids = ws.memberUids,
+                    customers = seedCustomers
                 )
             }
+        } else if (bundle.customers.isNotEmpty()) {
+            hasCompletedInitialCustomerSeedCheck = true
+        }
+
+        // 2. Keep local fixed CSV file (`ceko_pelanggan_database.csv`) synced with live Firestore customers
+        if (bundle.customers.isNotEmpty()) {
+            customerDbFileStore.saveCustomersToFile(bundle.customers)
+            val localConfig = store.sheetConfigFlow.first()
+            store.saveSyncSnapshot(
+                mergeWorkspaceIntoSheetConfig(localConfig, ws, bundle.customers),
+                bundle.customers
+            )
+        }
+
+        // 3. If Admin detects new workspace members not yet propagated to subcollections, propagate cleanly
+        val currentMemberSet = ws.memberUids.toSet()
+        if (ready.role == UserRole.ADMIN &&
+            currentMemberSet != lastSyncedMemberSet &&
+            currentMemberSet.size > 1
+        ) {
+            lastSyncedMemberSet = currentMemberSet
+            firestoreRepo.syncMemberUidsAcrossSubcollections(wsId, authenticatedUid, ws.memberUids)
+        } else {
+            lastSyncedMemberSet = currentMemberSet
+        }
+
+        // 4. Detect real-time TO additions pushed to Firestore by Admin/GSheet
+        val incomingKeys = bundle.customers.map {
+            it.idPelanggan.ifBlank { it.id }.trim().lowercase()
+        }.filter { it.isNotBlank() }.toSet()
+
+        if (!hasObservedFirstCustomerSnapshot) {
+            hasObservedFirstCustomerSnapshot = true
+            lastObservedCustomerIds = incomingKeys
+            lastNotifiedRemoteBatchAtMs = ws.lastCustomerAddedAtMs
+        } else {
+            val newlyAddedKeys = incomingKeys - lastObservedCustomerIds
+            if (newlyAddedKeys.isNotEmpty()) {
+                val addedCustomers = bundle.customers.filter {
+                    val key = it.idPelanggan.ifBlank { it.id }.trim().lowercase()
+                    newlyAddedKeys.contains(key)
+                }
+                if (addedCustomers.isNotEmpty()) {
+                    recordAndNotifyNewTo(addedCustomers, "Cloud Firestore")
+                }
+            } else if (ws.lastCustomerAddedAtMs > lastNotifiedRemoteBatchAtMs && ws.lastCustomerAddedSummary.isNotBlank()) {
+                lastNotifiedRemoteBatchAtMs = ws.lastCustomerAddedAtMs
+                val event = ToNotificationEvent(
+                    id = "notif-${ws.lastCustomerAddedAtMs}",
+                    title = "Update Data TO di Cloud",
+                    message = ws.lastCustomerAddedSummary,
+                    addedCount = 1,
+                    timestampMs = ws.lastCustomerAddedAtMs,
+                    isRead = false
+                )
+                chatStore.appendNotification(event)
+            }
+            lastObservedCustomerIds = incomingKeys
         }
     }
 
-    fun clearAuthError() {
-        transientState.update { it.copy(authError = null) }
+    private fun mergeWorkspaceIntoSheetConfig(
+        localConfig: SheetConfig,
+        ws: FirestoreWorkspace?,
+        customers: List<Customer>
+    ): SheetConfig {
+        if (ws == null) return localConfig
+        val parsed = when {
+            ws.appsScriptUrl.isNotBlank() -> GoogleSheetUrlParser.parseInput(ws.appsScriptUrl).getOrNull()
+            ws.sheetUrl.isNotBlank() -> GoogleSheetUrlParser.parseInput(ws.sheetUrl).getOrNull()
+            else -> null
+        }
+        val effectiveSheetParsed = if (ws.sheetUrl.isNotBlank()) {
+            GoogleSheetUrlParser.parseInput(ws.sheetUrl).getOrNull()
+        } else null
+
+        val mode = when {
+            ws.appsScriptUrl.isNotBlank() -> ConnectionMode.APPS_SCRIPT
+            ws.sheetUrl.isNotBlank() -> ConnectionMode.PUBLIC_SHEET
+            else -> ws.resolvedConnectionMode()
+        }
+
+        return SheetConfig(
+            rawInput = ws.appsScriptUrl.ifBlank { ws.sheetUrl },
+            mode = mode,
+            spreadsheetId = effectiveSheetParsed?.spreadsheetId ?: localConfig.spreadsheetId,
+            gid = effectiveSheetParsed?.gid ?: localConfig.gid,
+            publishedCsvUrl = effectiveSheetParsed?.publishedCsvUrl ?: localConfig.publishedCsvUrl,
+            appsScriptUrl = ws.appsScriptUrl,
+            databaseSheetUrl = ws.sheetUrl.ifBlank { effectiveSheetParsed?.displayDatabaseLink.orEmpty() },
+            isFixedDatabaseLocked = true,
+            lastSyncEpochMs = ws.updatedAt?.toDate()?.time ?: localConfig.lastSyncEpochMs,
+            diagnostics = SheetDiagnostics(
+                detectedHeaders = CsvParser.CANONICAL_HEADERS,
+                totalRows = customers.size,
+                mappedLocationsCount = customers.count { it.hasValidCoordinates }
+            )
+        )
     }
 
-    // --- Admin User Management ---
+    // --- Admin User / Google Team Management ---
 
-    fun createUser(
+    fun inviteMemberByEmail(
+        email: String,
         fullName: String,
-        username: String,
-        password: String,
         role: UserRole,
         onDone: () -> Unit = {}
     ) {
         if (!requireAdmin()) return
+        val wsId = bootstrapState.value?.workspaceId ?: return
+        val cleanEmail = email.trim().lowercase(Locale.US)
         val cleanName = fullName.trim()
-        val cleanUser = username.trim()
+        if (!EMAIL_REGEX.matches(cleanEmail)) {
+            showSnackbar("Masukkan alamat email Google yang valid (contoh: petugas@gmail.com).")
+            return
+        }
         if (cleanName.isBlank()) {
             showSnackbar("Nama lengkap user wajib diisi.")
             return
         }
-        if (!USERNAME_REGEX.matches(cleanUser)) {
-            showSnackbar("Username minimal 3 karakter (huruf, angka, titik, atau underscore).")
-            return
-        }
-        if (password.length < 6) {
-            showSnackbar("Password minimal 6 karakter.")
-            return
-        }
 
         viewModelScope.launch {
-            val users = accountDbStore.accountsFlow.first()
-            if (users.any { it.username.equals(cleanUser, ignoreCase = true) }) {
-                showSnackbar("Username '$cleanUser' sudah digunakan.")
-                return@launch
-            }
-            val hash = withContext(Dispatchers.Default) { PasswordHasher.hashPassword(password) }
-            val newUser = UserAccount(
-                id = "usr-${System.currentTimeMillis()}",
+            transientState.update { it.copy(isSavingMutation = true) }
+            firestoreRepo.inviteMemberByEmail(
+                workspaceId = wsId,
+                email = cleanEmail,
                 fullName = cleanName,
-                username = cleanUser,
-                passwordHash = hash,
-                role = role,
-                isActive = true
+                role = role
+            ).fold(
+                onSuccess = {
+                    transientState.update {
+                        it.copy(
+                            isSavingMutation = false,
+                            snackbarMessage = "Undangan Google untuk '$cleanEmail' (${role.shortLabel}) disimpan ke Cloud Firestore."
+                        )
+                    }
+                    onDone()
+                },
+                onFailure = { err ->
+                    transientState.update {
+                        it.copy(
+                            isSavingMutation = false,
+                            snackbarMessage = err.localizedMessage ?: "Gagal menyimpan undangan ke Cloud Firestore."
+                        )
+                    }
+                }
             )
-            val updated = users + newUser
-            accountDbStore.saveAccounts(updated)
-            syncUsersIfAppsScriptEnabled(updated)
-            showSnackbar("User '${newUser.fullName}' (${role.shortLabel}) ditambahkan ke file database akun.")
-            onDone()
+        }
+    }
+
+    fun revokeInvite(invite: FirestoreWorkspaceInvite) {
+        if (!requireAdmin()) return
+        val wsId = bootstrapState.value?.workspaceId ?: return
+        viewModelScope.launch {
+            firestoreRepo.revokeInvite(wsId, invite).fold(
+                onSuccess = { showSnackbar("Undangan untuk ${invite.email} dibatalkan.") },
+                onFailure = { err -> showSnackbar(err.localizedMessage ?: "Gagal membatalkan undangan.") }
+            )
         }
     }
 
     fun toggleUserActive(target: UserAccount) {
         if (!requireAdmin()) return
-        if (target.id == uiState.value.currentUser?.id) {
+        val wsId = bootstrapState.value?.workspaceId ?: return
+        if (target.id == authenticatedUid) {
             showSnackbar("Anda tidak dapat menonaktifkan akun sendiri.")
             return
         }
         viewModelScope.launch {
-            val users = accountDbStore.accountsFlow.first()
-            val updated = users.map {
-                if (it.id == target.id) it.copy(isActive = !it.isActive) else it
-            }
-            accountDbStore.saveAccounts(updated)
-            syncUsersIfAppsScriptEnabled(updated)
-            showSnackbar(
-                if (!target.isActive) "${target.fullName} diaktifkan." else "${target.fullName} dinonaktifkan."
+            firestoreRepo.updateMemberByAdmin(
+                workspaceId = wsId,
+                targetUid = target.id,
+                fullName = target.fullName,
+                role = target.role,
+                active = !target.isActive
+            ).fold(
+                onSuccess = {
+                    showSnackbar(
+                        if (!target.isActive) "${target.fullName} diaktifkan." else "${target.fullName} dinonaktifkan."
+                    )
+                },
+                onFailure = { err ->
+                    showSnackbar(err.localizedMessage ?: "Gagal memperbarui status user di Cloud Firestore.")
+                }
             )
         }
     }
 
-    fun resetUserPassword(target: UserAccount, newPassword: String, onDone: () -> Unit = {}) {
-        if (!requireAdmin()) return
-        if (newPassword.length < 6) {
-            showSnackbar("Password baru minimal 6 karakter.")
-            return
-        }
-        viewModelScope.launch {
-            val hash = withContext(Dispatchers.Default) { PasswordHasher.hashPassword(newPassword) }
-            val users = accountDbStore.accountsFlow.first()
-            val updated = users.map {
-                if (it.id == target.id) it.copy(passwordHash = hash) else it
-            }
-            accountDbStore.saveAccounts(updated)
-            syncUsersIfAppsScriptEnabled(updated)
-            showSnackbar("Password untuk @${target.username} diperbarui.")
-            onDone()
-        }
-    }
-
-    fun changeOwnPassword(oldPassword: String, newPassword: String, onDone: () -> Unit = {}) {
-        if (!requireAdmin()) return
-        val current = uiState.value.currentUser ?: return
-        if (newPassword.length < 6) {
-            showSnackbar("Password baru minimal 6 karakter.")
-            return
-        }
-        viewModelScope.launch {
-            val validOld = withContext(Dispatchers.Default) {
-                PasswordHasher.verifyPassword(oldPassword, current.passwordHash)
-            }
-            if (!validOld) {
-                showSnackbar("Password lama tidak sesuai.")
-                return@launch
-            }
-            val newHash = withContext(Dispatchers.Default) { PasswordHasher.hashPassword(newPassword) }
-            val users = accountDbStore.accountsFlow.first()
-            val updated = users.map {
-                if (it.id == current.id) it.copy(passwordHash = newHash) else it
-            }
-            accountDbStore.saveAccounts(updated)
-            syncUsersIfAppsScriptEnabled(updated)
-            showSnackbar("Password Anda berhasil diperbarui.")
-            onDone()
-        }
-    }
-
     fun updateOwnProfilePhoto(imageUri: Uri) {
-        val current = uiState.value.currentUser ?: return
+        val wsId = bootstrapState.value?.workspaceId ?: return
         viewModelScope.launch {
             val saved = ImageStorageHelper.savePickedImage(
                 context = getApplication(),
                 sourceUri = imageUri,
                 subDir = "avatars",
-                fileNamePrefix = "avatar_${current.id}",
+                fileNamePrefix = "avatar_$authenticatedUid",
                 maxDimensionPx = 384
             )
             saved.fold(
                 onSuccess = { res ->
-                    val users = accountDbStore.accountsFlow.first()
-                    val updated = users.map {
-                        if (it.id == current.id) it.copy(profilePhotoUri = res.internalPath) else it
-                    }
-                    accountDbStore.saveAccounts(updated)
-                    showSnackbar("Foto profil Anda berhasil diperbarui.")
+                    firestoreRepo.updateOwnProfilePhoto(wsId, res.internalPath).fold(
+                        onSuccess = { showSnackbar("Foto profil Anda berhasil diperbarui.") },
+                        onFailure = { err -> showSnackbar(err.localizedMessage ?: "Gagal menyinkronkan foto profil.") }
+                    )
                 },
                 onFailure = { err ->
                     showSnackbar(err.message ?: "Gagal memperbarui foto profil.")
@@ -672,22 +669,21 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
         onDone: () -> Unit = {}
     ) {
         if (!requireAdmin()) return
+        val wsId = bootstrapState.value?.workspaceId ?: return
         val cleanName = fullName.trim()
         if (cleanName.isBlank()) {
             showSnackbar("Nama lengkap wajib diisi.")
             return
         }
+        if (target.role == UserRole.ADMIN && role != UserRole.ADMIN &&
+            uiState.value.users.count { it.role == UserRole.ADMIN && it.isActive } <= 1
+        ) {
+            showSnackbar("Harus ada minimal satu Admin aktif.")
+            return
+        }
 
         viewModelScope.launch {
-            val users = accountDbStore.accountsFlow.first()
-            if (target.role == UserRole.ADMIN && role != UserRole.ADMIN &&
-                users.count { it.role == UserRole.ADMIN && it.isActive } <= 1
-            ) {
-                showSnackbar("Harus ada minimal satu Admin aktif.")
-                return@launch
-            }
-
-            var resolvedPhoto = target.profilePhotoUri
+            var resolvedPhoto: String? = null
             if (newPhotoUri != null) {
                 ImageStorageHelper.savePickedImage(
                     context = getApplication(),
@@ -699,270 +695,84 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
                     resolvedPhoto = res.internalPath
                 }
             }
-
-            val updated = users.map {
-                if (it.id == target.id) {
-                    it.copy(
-                        fullName = cleanName,
-                        role = role,
-                        profilePhotoUri = resolvedPhoto
-                    )
-                } else {
-                    it
+            firestoreRepo.updateMemberByAdmin(
+                workspaceId = wsId,
+                targetUid = target.id,
+                fullName = cleanName,
+                role = role,
+                active = target.isActive,
+                photoUrl = resolvedPhoto
+            ).fold(
+                onSuccess = {
+                    showSnackbar("Data user '$cleanName' diperbarui di Cloud Firestore.")
+                    onDone()
+                },
+                onFailure = { err ->
+                    showSnackbar(err.localizedMessage ?: "Gagal memperbarui user.")
                 }
-            }
-            accountDbStore.saveAccounts(updated)
-            syncUsersIfAppsScriptEnabled(updated)
-            showSnackbar("Data user '${cleanName}' diperbarui di file database akun.")
-            onDone()
+            )
         }
     }
 
     fun deleteUser(target: UserAccount) {
         if (!requireAdmin()) return
-        if (target.id == uiState.value.currentUser?.id) {
+        val wsId = bootstrapState.value?.workspaceId ?: return
+        if (target.id == authenticatedUid) {
             showSnackbar("Anda tidak dapat menghapus akun yang sedang login.")
             return
         }
+        if (target.role == UserRole.ADMIN &&
+            uiState.value.users.count { it.role == UserRole.ADMIN && it.isActive } <= 1
+        ) {
+            showSnackbar("Harus ada minimal satu Admin aktif.")
+            return
+        }
         viewModelScope.launch {
-            val users = accountDbStore.accountsFlow.first()
-            if (target.role == UserRole.ADMIN && users.count { it.role == UserRole.ADMIN && it.isActive } <= 1) {
-                showSnackbar("Harus ada minimal satu Admin aktif.")
-                return@launch
-            }
-            val updated = users.filterNot { it.id == target.id }
-            accountDbStore.saveAccounts(updated)
-            syncUsersIfAppsScriptEnabled(updated)
-            showSnackbar("User '${target.fullName}' dihapus dari file database akun.")
+            firestoreRepo.removeMemberByAdmin(wsId, target.id).fold(
+                onSuccess = { showSnackbar("User '${target.fullName}' dihapus dari workspace.") },
+                onFailure = { err -> showSnackbar(err.localizedMessage ?: "Gagal menghapus user.") }
+            )
         }
     }
 
     fun exportAccountDatabaseToUri(uri: Uri) {
         if (!requireAdmin()) return
         viewModelScope.launch {
-            val users = accountDbStore.accountsFlow.first()
+            val users = uiState.value.users
             val csvText = AccountDatabaseFileStore.exportAccountsToCsv(users)
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     getApplication<Application>().contentResolver
                         .openOutputStream(uri)?.bufferedWriter()?.use { it.write(csvText) }
-                        ?: throw IllegalStateException("Tidak dapat menulis file database akun.")
+                        ?: throw IllegalStateException("Tidak dapat menulis file daftar user.")
                 }
             }
             result.fold(
-                onSuccess = {
-                    showSnackbar("File database akun berhasil diekspor (${users.size} akun).")
-                },
-                onFailure = { err ->
-                    showSnackbar(err.message ?: "Gagal mengekspor file database akun.")
-                }
+                onSuccess = { showSnackbar("Daftar ${users.size} akun diekspor ke CSV.") },
+                onFailure = { err -> showSnackbar(err.message ?: "Gagal mengekspor akun.") }
             )
         }
     }
 
-    fun importAccountDatabaseFromUri(uri: Uri) {
+    // --- Spreadsheet, CSV & Cloud Firestore Customer Database Operations ---
+
+    fun shareCustomerDatabaseFile() {
         if (!requireAdmin()) return
         viewModelScope.launch {
-            transientState.update { it.copy(isSavingMutation = true) }
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val rawText = getApplication<Application>().contentResolver
-                        .openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        ?: throw IllegalStateException("Tidak dapat membaca file database akun.")
-                    AccountDatabaseFileStore.parseAccountsFileContent(rawText)
-                }
-            }
-            result.fold(
-                onSuccess = { imported ->
-                    if (imported.isEmpty()) {
-                        transientState.update { it.copy(isSavingMutation = false) }
-                        showSnackbar("File akun kosong atau format kolom tidak sesuai.")
-                        return@launch
-                    }
-                    val currentAdmin = uiState.value.currentUser
-                    val currentUsers = accountDbStore.accountsFlow.first()
-                    val merged = mergeRemoteAndLocalUsers(currentUsers, imported).let { list ->
-                        if (currentAdmin != null && list.none { it.id == currentAdmin.id }) {
-                            list + currentAdmin
-                        } else list
-                    }
-                    accountDbStore.saveAccounts(merged)
-                    syncUsersIfAppsScriptEnabled(merged)
-                    transientState.update { it.copy(isSavingMutation = false) }
-                    showSnackbar("Berhasil impor ${imported.size} akun ke file database akun.")
-                },
-                onFailure = { err ->
-                    transientState.update { it.copy(isSavingMutation = false) }
-                    showSnackbar(err.message ?: "Gagal mengimpor file database akun.")
-                }
+            val customers = uiState.value.allCustomers
+            customerDbFileStore.saveCustomersToFile(customers)
+            val uri = customerDbFileStore.getShareableUri(getApplication())
+            LocationAndIntentHelper.shareCsvFile(
+                context = getApplication(),
+                fileUri = uri,
+                fileName = CustomerDatabaseFileStore.CUSTOMER_DB_FILE_NAME
             )
-        }
-    }
-
-    fun connectAccountDatabaseSheet(rawUrl: String) {
-        if (!requireAdmin()) return
-        val parsed = GoogleSheetUrlParser.parseInput(rawUrl)
-        if (parsed.isFailure) {
-            showSnackbar(parsed.exceptionOrNull()?.message ?: "URL Apps Script akun tidak valid.")
-            return
-        }
-        val sheetParsed = parsed.getOrThrow()
-        if (sheetParsed.mode != ConnectionMode.APPS_SCRIPT) {
-            showSnackbar("Gunakan URL Web App Google Apps Script (/exec) khusus database akun.")
-            return
-        }
-        viewModelScope.launch {
-            transientState.update { it.copy(isSavingMutation = true) }
-            val localUsers = accountDbStore.accountsFlow.first()
-            val fetchRes = repository.fetchUsersFromAppsScript(sheetParsed.appsScriptUrl)
-            val finalUsers = fetchRes.getOrNull()?.let { remote ->
-                if (remote.isNotEmpty()) mergeRemoteAndLocalUsers(localUsers, remote) else localUsers
-            } ?: localUsers
-            accountDbStore.saveAccounts(finalUsers)
-            val pushRes = repository.syncUsersWithAppsScript(sheetParsed.appsScriptUrl, finalUsers)
-            transientState.update { it.copy(isSavingMutation = false) }
-            pushRes.fold(
-                onSuccess = {
-                    accountDbStore.saveAccountConfig(
-                        AccountDatabaseConfig(
-                            accountAppsScriptUrl = sheetParsed.appsScriptUrl,
-                            lastSyncEpochMs = System.currentTimeMillis()
-                        )
-                    )
-                    showSnackbar("Google Sheet Akun terpisah tersinkron (${finalUsers.size} akun).")
-                },
-                onFailure = { err ->
-                    showSnackbar(err.message ?: "Gagal menyinkronkan ke Google Sheet akun.")
-                }
-            )
-        }
-    }
-
-    fun syncUsersWithSheet() {
-        if (!requireAdmin()) return
-        viewModelScope.launch {
-            val accountScriptUrl = accountDbStore.accountConfigFlow.first().accountAppsScriptUrl
-            val customerConfig = store.sheetConfigFlow.first()
-            val targetUrl = accountScriptUrl.ifBlank {
-                if (customerConfig.isWriteEnabled) customerConfig.appsScriptUrl else ""
-            }
-            if (targetUrl.isBlank()) {
-                showSnackbar("Tempel URL Apps Script Akun Terpisah atau URL Apps Script utama terlebih dahulu.")
-                return@launch
-            }
-            transientState.update { it.copy(isSavingMutation = true) }
-            val localUsers = accountDbStore.accountsFlow.first()
-            val result = repository.syncUsersWithAppsScript(targetUrl, localUsers)
-            transientState.update { it.copy(isSavingMutation = false) }
-            result.fold(
-                onSuccess = {
-                    if (accountScriptUrl.isNotBlank()) {
-                        accountDbStore.saveAccountConfig(
-                            accountDbStore.accountConfigFlow.first().copy(lastSyncEpochMs = System.currentTimeMillis())
-                        )
-                    }
-                    showSnackbar("Daftar ${localUsers.size} akun disinkronkan ke Google Sheet Akun.")
-                },
-                onFailure = { err ->
-                    showSnackbar(err.message ?: "Gagal menyinkronkan akun ke GSheet.")
-                }
-            )
-        }
-    }
-
-    fun pushAllCustomersToSheet() {
-        if (!requireAdmin()) return
-        viewModelScope.launch {
-            val config = store.sheetConfigFlow.first()
-            if (!config.isWriteEnabled) {
-                showSnackbar("Hubungkan URL Apps Script (/exec) agar dapat menulis seluruh data ke Google Sheet.")
-                return@launch
-            }
-            val customers = store.cachedCustomersFlow.first()
-            transientState.update { it.copy(isSavingMutation = true) }
-            val result = repository.syncAllCustomersWithAppsScript(config.appsScriptUrl, customers)
-            transientState.update { it.copy(isSavingMutation = false) }
-            result.fold(
-                onSuccess = {
-                    store.saveSyncSnapshot(
-                        config.copy(
-                            lastSyncEpochMs = System.currentTimeMillis(),
-                            diagnostics = SheetDiagnostics(
-                                detectedHeaders = CsvParser.CANONICAL_HEADERS,
-                                totalRows = customers.size,
-                                mappedLocationsCount = customers.count { it.hasValidCoordinates }
-                            )
-                        ),
-                        customers
-                    )
-                    showSnackbar("${customers.size} baris pelanggan berhasil diperbarui ke Google Sheet.")
-                },
-                onFailure = { err ->
-                    showSnackbar(err.message ?: "Gagal memperbarui data ke Google Sheet.")
-                }
-            )
-        }
-    }
-
-    fun quickMarkInspectedToday(customer: Customer) {
-        if (!requireAdmin()) return
-        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val updated = customer.copy(tanggalTerakhirDiperiksa = today)
-        saveCustomer(customer = updated, isEdit = true)
-    }
-
-    private suspend fun syncUsersIfAppsScriptEnabled(users: List<UserAccount>) {
-        val accountScriptUrl = accountDbStore.accountConfigFlow.first().accountAppsScriptUrl
-        val customerConfig = store.sheetConfigFlow.first()
-        val targetUrl = accountScriptUrl.ifBlank {
-            if (customerConfig.isWriteEnabled) customerConfig.appsScriptUrl else ""
-        }
-        if (targetUrl.isNotBlank()) {
-            repository.syncUsersWithAppsScript(targetUrl, users)
-        }
-    }
-
-    private fun mergeRemoteAndLocalUsers(
-        local: List<UserAccount>,
-        remote: List<UserAccount>
-    ): List<UserAccount> {
-        val byUsername = linkedMapOf<String, UserAccount>()
-        local.forEach { byUsername[it.username.lowercase()] = it }
-        remote.forEach { r ->
-            val existing = byUsername[r.username.lowercase()]
-            byUsername[r.username.lowercase()] = if (existing != null && r.profilePhotoUri.isBlank()) {
-                r.copy(profilePhotoUri = existing.profilePhotoUri)
-            } else {
-                r
-            }
-        }
-        return byUsername.values.toList()
-    }
-
-    // --- Spreadsheet & Map Operations ---
-
-    fun initializeLocalAdminSpreadsheet() {
-        if (!requireAdmin()) return
-        viewModelScope.launch {
-            val currentCustomers = store.cachedCustomersFlow.first()
-            val currentConfig = store.sheetConfigFlow.first()
-            val newConfig = SheetConfig(
-                rawInput = currentConfig.rawInput,
-                mode = ConnectionMode.LOCAL_ADMIN_SHEET,
-                lastSyncEpochMs = System.currentTimeMillis(),
-                diagnostics = SheetDiagnostics(
-                    detectedHeaders = CsvParser.CANONICAL_HEADERS,
-                    totalRows = currentCustomers.size,
-                    mappedLocationsCount = currentCustomers.count { it.hasValidCoordinates }
-                )
-            )
-            store.saveSyncSnapshot(newConfig, currentCustomers)
-            showSnackbar("Spreadsheet Admin siap digunakan. Anda dapat menambah, mengedit, dan mengekspor data.")
         }
     }
 
     fun importCsvFromUri(uri: Uri) {
         if (!requireAdmin()) return
+        val ready = bootstrapState.value ?: return
         viewModelScope.launch {
             transientState.update { it.copy(syncState = SyncUiState.Loading) }
             val result = withContext(Dispatchers.IO) {
@@ -975,27 +785,39 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
             }
             result.fold(
                 onSuccess = { (customers, diagnostics) ->
-                    val config = SheetConfig(
-                        mode = ConnectionMode.LOCAL_ADMIN_SHEET,
-                        lastSyncEpochMs = System.currentTimeMillis(),
-                        diagnostics = diagnostics
+                    val memberUids = uiState.value.users.map { it.id }.ifEmpty { listOf(authenticatedUid) }
+                    firestoreRepo.batchUpsertCustomers(
+                        workspaceId = ready.workspaceId,
+                        ownerId = authenticatedUid,
+                        memberUids = memberUids,
+                        customers = customers
+                    ).fold(
+                        onSuccess = { count ->
+                            customerDbFileStore.saveCustomersToFile(customers)
+                            firestoreRepo.recordNewToAdditionSummary(
+                                ready.workspaceId,
+                                "Impor CSV: $count baris TO (${diagnostics.mappedLocationsCount} geotag)"
+                            )
+                            val msg = "Berhasil impor $count pelanggan ke Cloud Firestore & file tetap."
+                            transientState.update {
+                                it.copy(
+                                    syncState = SyncUiState.Success(msg),
+                                    snackbarMessage = msg
+                                )
+                            }
+                        },
+                        onFailure = { err ->
+                            val msg = err.localizedMessage ?: "Gagal menyimpan data CSV ke Firestore."
+                            transientState.update {
+                                it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg)
+                            }
+                        }
                     )
-                    store.saveSyncSnapshot(config, customers)
-                    val msg = "Berhasil impor ${customers.size} pelanggan (${diagnostics.mappedLocationsCount} geotag) ke Spreadsheet Admin."
-                    transientState.update {
-                        it.copy(
-                            syncState = SyncUiState.Success(msg),
-                            snackbarMessage = msg
-                        )
-                    }
                 },
                 onFailure = { err ->
                     val msg = err.message ?: "Gagal mengimpor file CSV."
                     transientState.update {
-                        it.copy(
-                            syncState = SyncUiState.Error(msg),
-                            snackbarMessage = msg
-                        )
+                        it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg)
                     }
                 }
             )
@@ -1005,7 +827,7 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
     fun exportCsvToUri(uri: Uri) {
         if (!requireAdmin()) return
         viewModelScope.launch {
-            val customers = store.cachedCustomersFlow.first()
+            val customers = uiState.value.allCustomers
             val csvText = CsvParser.exportCustomersToCsv(customers)
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -1016,7 +838,7 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
             }
             result.fold(
                 onSuccess = {
-                    showSnackbar("Spreadsheet berhasil diekspor (${customers.size} baris). Buka dengan Google Sheets.")
+                    showSnackbar("File database diekspor (${customers.size} baris). Siap dibuka di Google Sheets.")
                 },
                 onFailure = { err ->
                     showSnackbar(err.message ?: "Gagal mengekspor CSV.")
@@ -1025,70 +847,242 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun connectAndSync(rawUrl: String, onSuccess: () -> Unit = {}) {
+    fun updateDatabaseLinks(
+        sheetUrlInput: String,
+        appsScriptUrlInput: String,
+        syncNow: Boolean,
+        onDone: () -> Unit = {}
+    ) {
         if (!requireAdmin()) return
-        val parsed = GoogleSheetUrlParser.parseInput(rawUrl)
-        if (parsed.isFailure) {
-            val msg = parsed.exceptionOrNull()?.message ?: "URL tidak valid."
-            transientState.update { it.copy(syncState = SyncUiState.Error(msg)) }
-            return
+        val wsId = bootstrapState.value?.workspaceId ?: return
+        val cleanSheet = sheetUrlInput.trim()
+        val cleanScript = appsScriptUrlInput.trim()
+
+        var parsedSheet: SheetConfig? = null
+        if (cleanSheet.isNotBlank()) {
+            val res = GoogleSheetUrlParser.parseInput(cleanSheet)
+            if (res.isFailure) {
+                val msg = res.exceptionOrNull()?.message ?: "Link Google Sheet tidak valid."
+                transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
+                return
+            }
+            val cfg = res.getOrThrow()
+            if (cfg.mode == ConnectionMode.APPS_SCRIPT && cleanScript.isBlank()) {
+                parsedSheet = null
+            } else {
+                parsedSheet = cfg
+            }
         }
-        val config = parsed.getOrThrow()
-        performSync(config, onSuccess)
+
+        val resolvedScriptRaw = if (cleanScript.isNotBlank()) {
+            cleanScript
+        } else if (cleanSheet.isNotBlank() && parsedSheet == null) {
+            cleanSheet
+        } else {
+            ""
+        }
+
+        var parsedScript: SheetConfig? = null
+        if (resolvedScriptRaw.isNotBlank()) {
+            val res = GoogleSheetUrlParser.parseInput(resolvedScriptRaw)
+            if (res.isFailure) {
+                val msg = res.exceptionOrNull()?.message ?: "URL Apps Script (/exec) tidak valid."
+                transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
+                return
+            }
+            val cfg = res.getOrThrow()
+            if (cfg.mode != ConnectionMode.APPS_SCRIPT) {
+                val msg = "URL Apps Script harus berasal dari script.google.com/macros/s/.../exec."
+                transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
+                return
+            }
+            parsedScript = cfg
+        }
+
+        viewModelScope.launch {
+            val nextMode = when {
+                parsedScript != null -> ConnectionMode.APPS_SCRIPT
+                parsedSheet != null -> ConnectionMode.PUBLIC_SHEET
+                else -> ConnectionMode.LOCAL_ADMIN_SHEET
+            }
+            val nextSheetUrl = parsedSheet?.displayDatabaseLink.orEmpty()
+            val nextScriptUrl = parsedScript?.appsScriptUrl.orEmpty()
+
+            firestoreRepo.updateWorkspaceLinks(
+                workspaceId = wsId,
+                sheetUrl = nextSheetUrl,
+                appsScriptUrl = nextScriptUrl,
+                connectionMode = nextMode
+            ).fold(
+                onSuccess = {
+                    val nextConfig = SheetConfig(
+                        rawInput = nextScriptUrl.ifBlank { parsedSheet?.rawInput.orEmpty() },
+                        mode = nextMode,
+                        spreadsheetId = parsedSheet?.spreadsheetId.orEmpty(),
+                        gid = parsedSheet?.gid ?: "0",
+                        publishedCsvUrl = parsedSheet?.publishedCsvUrl.orEmpty(),
+                        appsScriptUrl = nextScriptUrl,
+                        databaseSheetUrl = nextSheetUrl,
+                        isFixedDatabaseLocked = true,
+                        lastSyncEpochMs = System.currentTimeMillis(),
+                        diagnostics = uiState.value.config.diagnostics
+                    )
+                    store.saveSyncSnapshot(nextConfig, uiState.value.allCustomers)
+                    if (syncNow && nextConfig.mode != ConnectionMode.LOCAL_ADMIN_SHEET) {
+                        performSyncFromGSheetToFirestore(nextConfig, onDone)
+                    } else {
+                        transientState.update {
+                            it.copy(
+                                syncState = SyncUiState.Idle,
+                                snackbarMessage = "Link database disimpan online ke Cloud Firestore."
+                            )
+                        }
+                        onDone()
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.localizedMessage ?: "Gagal menyimpan link database ke Firestore."
+                    transientState.update { it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg) }
+                }
+            )
+        }
     }
 
     fun refreshSync() {
         viewModelScope.launch {
-            val currentConfig = store.sheetConfigFlow.first()
-            if (currentConfig.mode == ConnectionMode.LOCAL_ADMIN_SHEET) {
-                showSnackbar("Menggunakan Spreadsheet Admin lokal. Ekspor CSV atau hubungkan Apps Script untuk sinkron cloud.")
+            val currentConfig = uiState.value.config
+            if (currentConfig.mode == ConnectionMode.LOCAL_ADMIN_SHEET || !currentConfig.hasCloudLink) {
+                showSnackbar("Data tersinkron real-time dengan Cloud Firestore. Tambahkan link GSheet jika ingin menarik data sheet eksternal.")
                 return@launch
             }
-            if (!currentConfig.isConnected) {
-                transientState.update {
-                    it.copy(syncState = SyncUiState.Error("Belum ada Google Sheet yang terhubung."))
-                }
-                return@launch
-            }
-            performSync(currentConfig)
+            performSyncFromGSheetToFirestore(currentConfig)
         }
     }
 
-    private fun performSync(config: SheetConfig, onSuccess: () -> Unit = {}) {
+    fun pushAllCustomersToSheet() {
+        if (!requireAdmin()) return
+        viewModelScope.launch {
+            val config = uiState.value.config
+            if (!config.isWriteEnabled) {
+                showSnackbar("Hubungkan URL Apps Script (/exec) agar dapat mendorong seluruh data ke Google Sheet.")
+                return@launch
+            }
+            val customers = uiState.value.allCustomers
+            transientState.update { it.copy(isSavingMutation = true) }
+            val result = gsheetRepo.syncAllCustomersWithAppsScript(config.appsScriptUrl, customers)
+            transientState.update { it.copy(isSavingMutation = false) }
+            result.fold(
+                onSuccess = {
+                    showSnackbar("${customers.size} baris pelanggan dari Firestore berhasil didorong ke Google Sheet.")
+                },
+                onFailure = { err ->
+                    showSnackbar(err.message ?: "Gagal memperbarui data ke Google Sheet.")
+                }
+            )
+        }
+    }
+
+    private fun performSyncFromGSheetToFirestore(config: SheetConfig, onSuccess: () -> Unit = {}) {
+        val ready = bootstrapState.value ?: return
         viewModelScope.launch {
             transientState.update { it.copy(syncState = SyncUiState.Loading) }
-            val previousCustomers = store.cachedCustomersFlow.first()
-            val result = repository.syncFromSheet(config)
+            val previousCustomers = uiState.value.allCustomers
+            val result = gsheetRepo.syncFromSheet(config)
             result.fold(
                 onSuccess = { syncResult ->
-                    val updatedConfig = config.copy(
-                        lastSyncEpochMs = System.currentTimeMillis(),
-                        diagnostics = syncResult.diagnostics
+                    val memberUids = uiState.value.users.map { it.id }.ifEmpty { listOf(authenticatedUid) }
+                    firestoreRepo.batchUpsertCustomers(
+                        workspaceId = ready.workspaceId,
+                        ownerId = authenticatedUid,
+                        memberUids = memberUids,
+                        customers = syncResult.customers
+                    ).fold(
+                        onSuccess = {
+                            val added = findNewlyAddedCustomers(previousCustomers, syncResult.customers)
+                            if (added.isNotEmpty() && previousCustomers.isNotEmpty()) {
+                                firestoreRepo.recordNewToAdditionSummary(
+                                    ready.workspaceId,
+                                    "Ditambahkan ${added.size} data TO baru dari Google Sheet"
+                                )
+                            }
+                            val msg = if (added.isNotEmpty() && previousCustomers.isNotEmpty()) {
+                                "Sinkron GSheet -> Firestore selesai: ${added.size} TO baru ditambahkan."
+                            } else {
+                                "Berhasil sinkronkan ${syncResult.customers.size} data TO ke Cloud Firestore."
+                            }
+                            transientState.update {
+                                it.copy(syncState = SyncUiState.Success(msg), snackbarMessage = msg)
+                            }
+                            onSuccess()
+                        },
+                        onFailure = { err ->
+                            val msg = err.localizedMessage ?: "Gagal menyimpan data GSheet ke Cloud Firestore."
+                            transientState.update {
+                                it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg)
+                            }
+                        }
                     )
-                    store.saveSyncSnapshot(updatedConfig, syncResult.customers)
-                    val added = findNewlyAddedCustomers(previousCustomers, syncResult.customers)
-                    if (added.isNotEmpty() && previousCustomers.isNotEmpty()) {
-                        recordAndNotifyNewTo(added, "Google Sheet")
-                    }
-                    val msg = if (added.isNotEmpty() && previousCustomers.isNotEmpty()) {
-                        "Sinkron selesai: ${added.size} data TO baru ditambahkan di Google Sheet."
-                    } else {
-                        "Berhasil sinkronkan ${syncResult.customers.size} data TO (${syncResult.diagnostics.mappedLocationsCount} titik peta)."
-                    }
-                    transientState.update {
-                        it.copy(
-                            syncState = SyncUiState.Success(msg),
-                            snackbarMessage = msg
-                        )
-                    }
-                    onSuccess()
                 },
                 onFailure = { error ->
                     val msg = error.message ?: "Gagal terhubung ke Google Sheets."
                     transientState.update {
+                        it.copy(syncState = SyncUiState.Error(msg), snackbarMessage = msg)
+                    }
+                }
+            )
+        }
+    }
+
+    fun quickMarkInspectedToday(customer: Customer) {
+        if (!requireAdmin()) return
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val updated = customer.copy(tanggalTerakhirDiperiksa = today)
+        saveCustomer(customer = updated, isEdit = true)
+    }
+
+    fun saveCustomer(customer: Customer, isEdit: Boolean, onDone: () -> Unit = {}) {
+        if (!requireAdmin()) return
+        val ready = bootstrapState.value ?: return
+        viewModelScope.launch {
+            transientState.update { it.copy(isSavingMutation = true) }
+            val memberUids = uiState.value.users.map { it.id }.ifEmpty { listOf(authenticatedUid) }
+
+            val fsRes = firestoreRepo.upsertCustomer(
+                workspaceId = ready.workspaceId,
+                ownerId = authenticatedUid,
+                memberUids = memberUids,
+                customer = customer,
+                isEdit = isEdit
+            )
+
+            fsRes.fold(
+                onSuccess = { docId ->
+                    val savedCustomer = customer.copy(id = docId)
+                    val config = uiState.value.config
+                    if (config.isWriteEnabled) {
+                        if (isEdit) gsheetRepo.updateCustomer(config.appsScriptUrl, savedCustomer)
+                        else gsheetRepo.createCustomer(config.appsScriptUrl, savedCustomer)
+                    }
+                    if (!isEdit) {
+                        firestoreRepo.recordNewToAdditionSummary(
+                            ready.workspaceId,
+                            "Admin menambahkan TO: ${savedCustomer.name} (${savedCustomer.idPelanggan.ifBlank { docId }})"
+                        )
+                    }
+                    transientState.update {
                         it.copy(
-                            syncState = SyncUiState.Error(msg),
-                            snackbarMessage = msg
+                            isSavingMutation = false,
+                            selectedCustomer = if (isEdit) savedCustomer else it.selectedCustomer,
+                            snackbarMessage = if (isEdit) "Data TO diperbarui di Cloud Firestore." else "Data TO baru disimpan ke Cloud Firestore."
+                        )
+                    }
+                    onDone()
+                },
+                onFailure = { error ->
+                    transientState.update {
+                        it.copy(
+                            isSavingMutation = false,
+                            snackbarMessage = error.localizedMessage ?: "Gagal menyimpan data ke Cloud Firestore."
                         )
                     }
                 }
@@ -1096,20 +1090,39 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun disconnectSheet() {
+    fun deleteCustomer(customer: Customer, onDone: () -> Unit = {}) {
         if (!requireAdmin()) return
+        val ready = bootstrapState.value ?: return
         viewModelScope.launch {
-            store.clearAll()
-            transientState.update {
-                it.copy(
-                    selectedCustomer = null,
-                    focusedMapCustomerId = null,
-                    syncState = SyncUiState.Idle,
-                    snackbarMessage = "Koneksi Google Sheets diputuskan dan cache dihapus."
-                )
-            }
+            transientState.update { it.copy(isSavingMutation = true) }
+            firestoreRepo.deleteCustomer(ready.workspaceId, customer.id).fold(
+                onSuccess = {
+                    val config = uiState.value.config
+                    if (config.isWriteEnabled) {
+                        gsheetRepo.deleteCustomer(config.appsScriptUrl, customer.id)
+                    }
+                    transientState.update {
+                        it.copy(
+                            isSavingMutation = false,
+                            selectedCustomer = null,
+                            snackbarMessage = "${customer.name} dihapus dari Cloud Firestore."
+                        )
+                    }
+                    onDone()
+                },
+                onFailure = { error ->
+                    transientState.update {
+                        it.copy(
+                            isSavingMutation = false,
+                            snackbarMessage = error.localizedMessage ?: "Gagal menghapus pelanggan di Cloud Firestore."
+                        )
+                    }
+                }
+            )
         }
     }
+
+    // --- Search, Filter, Map Focus & Location ---
 
     fun updateSearchQuery(query: String) {
         filterCriteria.update { it.copy(searchQuery = query) }
@@ -1149,145 +1162,7 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun saveCustomer(customer: Customer, isEdit: Boolean, onDone: () -> Unit = {}) {
-        if (!requireAdmin()) return
-        viewModelScope.launch {
-            val config = store.sheetConfigFlow.first()
-            transientState.update { it.copy(isSavingMutation = true) }
-
-            if (config.isWriteEnabled) {
-                val result = if (isEdit) {
-                    repository.updateCustomer(config.appsScriptUrl, customer)
-                } else {
-                    repository.createCustomer(config.appsScriptUrl, customer)
-                }
-                result.fold(
-                    onSuccess = {
-                        // Also preserve local house photo path if Apps Script sheet didn't echo it back
-                        val currentList = store.cachedCustomersFlow.first()
-                        val updatedList = if (isEdit) {
-                            currentList.map { if (it.id == customer.id) customer else it }
-                        } else {
-                            currentList + customer
-                        }
-                        store.saveSyncSnapshot(config, updatedList)
-                        if (!isEdit) {
-                            recordAndNotifyNewTo(listOf(customer), "Google Sheet")
-                        }
-                        transientState.update {
-                            it.copy(
-                                isSavingMutation = false,
-                                selectedCustomer = if (isEdit) customer else it.selectedCustomer,
-                                snackbarMessage = if (isEdit) "Data TO diperbarui di GSheet." else "Data TO baru ditambahkan ke GSheet."
-                            )
-                        }
-                        onDone()
-                    },
-                    onFailure = { error ->
-                        transientState.update {
-                            it.copy(
-                                isSavingMutation = false,
-                                snackbarMessage = error.message ?: "Gagal menyimpan perubahan ke Google Sheet."
-                            )
-                        }
-                    }
-                )
-            } else {
-                // Save directly to Admin Spreadsheet in app (auto-promoting NONE -> LOCAL_ADMIN_SHEET)
-                val currentList = store.cachedCustomersFlow.first()
-                val updatedList = if (isEdit) {
-                    currentList.map { if (it.id == customer.id) customer else it }
-                } else {
-                    currentList + customer
-                }
-                val activeConfig = if (config.mode == ConnectionMode.NONE) {
-                    SheetConfig(
-                        mode = ConnectionMode.LOCAL_ADMIN_SHEET,
-                        lastSyncEpochMs = System.currentTimeMillis(),
-                        diagnostics = SheetDiagnostics(
-                            detectedHeaders = CsvParser.CANONICAL_HEADERS,
-                            totalRows = updatedList.size,
-                            mappedLocationsCount = updatedList.count { it.hasValidCoordinates }
-                        )
-                    )
-                } else {
-                    config.copy(
-                        lastSyncEpochMs = System.currentTimeMillis(),
-                        diagnostics = (config.diagnostics ?: SheetDiagnostics()).copy(
-                            totalRows = updatedList.size,
-                            mappedLocationsCount = updatedList.count { it.hasValidCoordinates }
-                        )
-                    )
-                }
-                store.saveSyncSnapshot(activeConfig, updatedList)
-                if (!isEdit) {
-                    recordAndNotifyNewTo(listOf(customer), "Spreadsheet Admin")
-                }
-                transientState.update {
-                    it.copy(
-                        isSavingMutation = false,
-                        selectedCustomer = if (isEdit) customer else it.selectedCustomer,
-                        snackbarMessage = if (isEdit) "Data TO diperbarui di Spreadsheet Admin." else "Data TO ditambahkan ke Spreadsheet Admin."
-                    )
-                }
-                onDone()
-            }
-        }
-    }
-
-    fun deleteCustomer(customer: Customer, onDone: () -> Unit = {}) {
-        if (!requireAdmin()) return
-        viewModelScope.launch {
-            val config = store.sheetConfigFlow.first()
-            transientState.update { it.copy(isSavingMutation = true) }
-
-            if (config.isWriteEnabled) {
-                val result = repository.deleteCustomer(config.appsScriptUrl, customer.id)
-                result.fold(
-                    onSuccess = {
-                        val updatedList = store.cachedCustomersFlow.first().filterNot { it.id == customer.id }
-                        store.saveSyncSnapshot(config, updatedList)
-                        transientState.update {
-                            it.copy(
-                                isSavingMutation = false,
-                                selectedCustomer = null,
-                                snackbarMessage = "${customer.name} dihapus dari Google Sheet."
-                            )
-                        }
-                        onDone()
-                    },
-                    onFailure = { error ->
-                        transientState.update {
-                            it.copy(
-                                isSavingMutation = false,
-                                snackbarMessage = error.message ?: "Gagal menghapus pelanggan."
-                            )
-                        }
-                    }
-                )
-            } else {
-                val updatedList = store.cachedCustomersFlow.first().filterNot { it.id == customer.id }
-                val updatedConfig = config.copy(
-                    lastSyncEpochMs = System.currentTimeMillis(),
-                    diagnostics = config.diagnostics?.copy(
-                        totalRows = updatedList.size,
-                        mappedLocationsCount = updatedList.count { it.hasValidCoordinates }
-                    )
-                )
-                store.saveSyncSnapshot(updatedConfig, updatedList)
-                transientState.update {
-                    it.copy(
-                        isSavingMutation = false,
-                        selectedCustomer = null,
-                        snackbarMessage = "${customer.name} dihapus dari Spreadsheet Admin."
-                    )
-                }
-                onDone()
-            }
-        }
-    }
-
-    // --- Chat Community, Online Presence & TO Notifications ---
+    // --- Real-Time Community Chat & Online Presence ---
 
     fun sendChatMessage(
         rawText: String,
@@ -1295,6 +1170,7 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
         referencedCustomer: Customer?
     ) {
         val sender = uiState.value.currentUser ?: return
+        val wsId = bootstrapState.value?.workspaceId ?: return
         val cleanText = rawText.trim()
         if (cleanText.isBlank()) return
 
@@ -1305,8 +1181,9 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
 
         viewModelScope.launch {
             val now = System.currentTimeMillis()
+            val memberUids = uiState.value.users.map { it.id }.ifEmpty { listOf(authenticatedUid) }
             val message = ChatMessage(
-                id = "msg-${now}-${sender.username}",
+                id = "msg-${now}-${authenticatedUid.take(8)}",
                 senderId = sender.id,
                 senderName = sender.fullName,
                 senderUsername = sender.username,
@@ -1319,60 +1196,47 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
                 timestampMs = now
             )
 
-            val updatedMessages = chatStore.messagesFlow.first() + message
-            chatStore.saveMessages(updatedMessages)
-            touchUserPresence(sender.id, now)
-
-            val scriptUrl = resolveActiveAppsScriptUrl()
-            if (scriptUrl.isNotBlank()) {
-                repository.sendChatMessageToAppsScript(scriptUrl, message).onFailure { err ->
-                    showSnackbar("Pesan tersimpan lokal (sinkron GSheet gagal: ${err.message})")
-                }
+            firestoreRepo.sendChatMessage(wsId, memberUids, message).onFailure { err ->
+                showSnackbar(err.localizedMessage ?: "Gagal mengirim pesan ke Cloud Firestore.")
             }
+            firestoreRepo.touchPresence(wsId)
         }
     }
 
     fun setChatDisabled(disabled: Boolean) {
         if (!requireAdmin()) return
         val admin = uiState.value.currentUser ?: return
+        val wsId = bootstrapState.value?.workspaceId ?: return
         viewModelScope.launch {
             val notice = if (disabled) {
                 "Chat dinonaktifkan sementara oleh Admin (${admin.fullName})."
             } else {
-                ""
+                "Chat aktif kembali."
             }
-            val nextState = ChatCommunityState(
-                isChatDisabled = disabled,
+            firestoreRepo.setChatDisabled(
+                workspaceId = wsId,
+                disabled = disabled,
                 disabledBy = admin.fullName,
-                disabledNotice = notice.ifBlank { "Chat dinonaktifkan sementara oleh Admin." },
-                updatedAtMs = System.currentTimeMillis()
-            )
-            chatStore.saveChatConfig(nextState)
-
-            val scriptUrl = resolveActiveAppsScriptUrl()
-            if (scriptUrl.isNotBlank()) {
-                repository.setChatDisabledInAppsScript(
-                    appsScriptUrl = scriptUrl,
-                    isDisabled = disabled,
-                    adminUsername = admin.username,
-                    disabledBy = admin.fullName,
-                    disabledNotice = nextState.disabledNotice
-                )
-            }
-            showSnackbar(
-                if (disabled) "Chat dinonaktifkan sementara untuk pengguna."
-                else "Chat diaktifkan kembali."
+                disabledNotice = notice
+            ).fold(
+                onSuccess = {
+                    showSnackbar(
+                        if (disabled) "Chat dinonaktifkan sementara untuk pengguna."
+                        else "Chat diaktifkan kembali."
+                    )
+                },
+                onFailure = { err ->
+                    showSnackbar(err.localizedMessage ?: "Gagal mengubah status chat.")
+                }
             )
         }
     }
 
     fun refreshChatNow() {
+        val wsId = bootstrapState.value?.workspaceId ?: return
         viewModelScope.launch {
-            val current = uiState.value.currentUser ?: return@launch
-            val now = System.currentTimeMillis()
-            transientState.update { it.copy(presenceNowMs = now) }
-            touchUserPresence(current.id, now)
-            syncChatAndPresenceFromServer(current)
+            transientState.update { it.copy(presenceNowMs = System.currentTimeMillis()) }
+            firestoreRepo.touchPresence(wsId)
         }
     }
 
@@ -1388,99 +1252,45 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun startRealtimePollingLoop() {
+    private fun startPresenceAndSheetSyncLoop() {
         viewModelScope.launch {
             var cycle = 0
             while (isActive) {
-                delay(15_000L)
+                delay(30_000L)
                 cycle++
-                val current = uiState.value.currentUser ?: continue
-                val now = System.currentTimeMillis()
-                transientState.update { it.copy(presenceNowMs = now) }
-                touchUserPresence(current.id, now)
-                syncChatAndPresenceFromServer(current)
+                val ready = bootstrapState.value ?: continue
+                transientState.update { it.copy(presenceNowMs = System.currentTimeMillis()) }
+                firestoreRepo.touchPresence(ready.workspaceId)
 
-                // Check Google Sheet every 30s for newly added TO records
-                if (cycle % 2 == 0) {
-                    pollSheetForNewToAdditions()
+                // Admin checks external Google Sheet every 60s if a GSheet URL is linked
+                if (cycle % 2 == 0 && ready.role == UserRole.ADMIN) {
+                    pollExternalGSheetIfLinked(ready.workspaceId)
                 }
             }
         }
     }
 
-    private suspend fun syncChatAndPresenceFromServer(current: UserAccount) {
-        val accountScriptUrl = accountDbStore.accountConfigFlow.first().accountAppsScriptUrl
-        val customerConfig = store.sheetConfigFlow.first()
-        val userUrl = accountScriptUrl.ifBlank {
-            if (customerConfig.isWriteEnabled) customerConfig.appsScriptUrl else ""
-        }
-        val chatUrl = if (customerConfig.isWriteEnabled) customerConfig.appsScriptUrl else accountScriptUrl
-
-        if (userUrl.isNotBlank()) {
-            repository.sendUserHeartbeat(userUrl, current.id, current.username, System.currentTimeMillis())
-            repository.fetchUsersFromAppsScript(userUrl).onSuccess { remoteUsers ->
-                if (remoteUsers.isNotEmpty()) {
-                    val localUsers = accountDbStore.accountsFlow.first()
-                    accountDbStore.saveAccounts(mergeRemoteAndLocalUsers(localUsers, remoteUsers))
-                }
-            }
-        }
-
-        if (chatUrl.isNotBlank()) {
-            repository.fetchChatStateFromAppsScript(chatUrl).onSuccess { snap ->
-                val localMsgs = chatStore.messagesFlow.first()
-                val merged = (localMsgs + snap.messages)
-                    .distinctBy { it.id }
-                    .sortedBy { it.timestampMs }
-                chatStore.saveMessages(merged)
-                if (snap.chatState.updatedAtMs >= chatStore.chatConfigFlow.first().updatedAtMs) {
-                    chatStore.saveChatConfig(snap.chatState)
-                }
-            }
-        }
-    }
-
-    private suspend fun pollSheetForNewToAdditions() {
+    private suspend fun pollExternalGSheetIfLinked(workspaceId: String) {
         if (transientState.value.isSavingMutation || transientState.value.syncState is SyncUiState.Loading) return
-        val config = store.sheetConfigFlow.first()
-        if (!config.isConnected || config.mode == ConnectionMode.LOCAL_ADMIN_SHEET) return
-        val previous = store.cachedCustomersFlow.first()
-        repository.syncFromSheet(config).onSuccess { syncResult ->
+        val config = uiState.value.config
+        if (!config.hasCloudLink || config.mode == ConnectionMode.LOCAL_ADMIN_SHEET) return
+        val previous = uiState.value.allCustomers
+        gsheetRepo.syncFromSheet(config).onSuccess { syncResult ->
             val added = findNewlyAddedCustomers(previous, syncResult.customers)
             if (added.isNotEmpty() && previous.isNotEmpty()) {
-                store.saveSyncSnapshot(
-                    config.copy(
-                        lastSyncEpochMs = System.currentTimeMillis(),
-                        diagnostics = syncResult.diagnostics
-                    ),
-                    syncResult.customers
+                val memberUids = uiState.value.users.map { it.id }.ifEmpty { listOf(authenticatedUid) }
+                firestoreRepo.batchUpsertCustomers(
+                    workspaceId = workspaceId,
+                    ownerId = authenticatedUid,
+                    memberUids = memberUids,
+                    customers = added
                 )
-                recordAndNotifyNewTo(added, "Google Sheet")
-                showSnackbar("Notifikasi TO Baru: ${added.size} data TO ditambahkan Admin di GSheet.")
-            } else if (syncResult.customers.size != previous.size) {
-                store.saveSyncSnapshot(
-                    config.copy(
-                        lastSyncEpochMs = System.currentTimeMillis(),
-                        diagnostics = syncResult.diagnostics
-                    ),
-                    syncResult.customers
+                firestoreRepo.recordNewToAdditionSummary(
+                    workspaceId,
+                    "GSheet menambahkan ${added.size} data TO baru"
                 )
             }
         }
-    }
-
-    private suspend fun touchUserPresence(userId: String, timestampMs: Long) {
-        val users = accountDbStore.accountsFlow.first()
-        val updated = users.map {
-            if (it.id == userId) it.copy(lastSeenEpochMs = timestampMs) else it
-        }
-        accountDbStore.saveAccounts(updated)
-    }
-
-    private suspend fun resolveActiveAppsScriptUrl(): String {
-        val customerConfig = store.sheetConfigFlow.first()
-        if (customerConfig.isWriteEnabled) return customerConfig.appsScriptUrl
-        return accountDbStore.accountConfigFlow.first().accountAppsScriptUrl
     }
 
     private fun findNewlyAddedCustomers(
@@ -1530,6 +1340,6 @@ class CustomerViewModel(application: Application) : AndroidViewModel(application
     }
 
     companion object {
-        private val USERNAME_REGEX = Regex("""^[a-zA-Z0-9._@-]{3,40}$""")
+        private val EMAIL_REGEX = Regex("""^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$""")
     }
 }

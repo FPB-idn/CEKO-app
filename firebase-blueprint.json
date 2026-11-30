@@ -1,0 +1,367 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private Google-authenticated user profile and active workspace selection.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "description": "Lowercase verified Google account email (PII isolated to owner/admin)."
+        },
+        "fullName": {
+          "type": "string",
+          "description": "User display name."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Profile avatar URL or local photo URI."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["ADMIN", "VIEWER"],
+          "description": "Application-level role; defaults to VIEWER on registration."
+        },
+        "activeWorkspaceId": {
+          "type": "string",
+          "description": "Currently selected workspace ID (e.g. ulp_cicurug or personal ws_uid)."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the account is active."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last heartbeat timestamp (written via FieldValue.serverTimestamp())."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Account creation timestamp (written via FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp (written via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "email", "fullName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Trusted global admin allowlist entry keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Admin Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "description": "Lowercase admin Google email."
+        },
+        "grantedBy": {
+          "type": "string",
+          "description": "UID of the admin who granted access."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Grant timestamp (written via FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Update timestamp (written via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "email", "grantedBy", "createdAt", "updatedAt"]
+    },
+    "WorkspaceInvite": {
+      "title": "WorkspaceInvite",
+      "description": "Admin-created invitation allowing a Google email to join a team workspace.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Lowercase invited Google account email."
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Assigned display name for the invited user."
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Target workspace ID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["ADMIN", "VIEWER"],
+          "description": "Assigned role in the workspace."
+        },
+        "invitedByUid": {
+          "type": "string",
+          "description": "Admin UID who created the invite."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the invitation is active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Invite creation timestamp (written via FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Invite update timestamp (written via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["email", "fullName", "workspaceId", "role", "invitedByUid", "active", "createdAt", "updatedAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Shared CEKO workspace holding Google Sheet link config, chat moderation state, and membership.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the workspace owner."
+        },
+        "title": {
+          "type": "string",
+          "description": "Workspace display title."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded list (max 50) of member UIDs."
+        },
+        "invitedEmails": {
+          "type": "array",
+          "description": "Bounded list (max 50) of lowercase invited Google emails."
+        },
+        "sheetUrl": {
+          "type": "string",
+          "description": "Linked Google Sheets URL."
+        },
+        "appsScriptUrl": {
+          "type": "string",
+          "description": "Linked Google Apps Script /exec URL."
+        },
+        "connectionMode": {
+          "type": "string",
+          "enum": ["LOCAL_ADMIN_SHEET", "PUBLIC_SHEET", "APPS_SCRIPT"],
+          "description": "Current Google Sheets sync mode."
+        },
+        "chatDisabled": {
+          "type": "boolean",
+          "description": "Whether non-admin chat sending is temporarily disabled."
+        },
+        "disabledBy": {
+          "type": "string",
+          "description": "Admin display name who disabled chat."
+        },
+        "disabledNotice": {
+          "type": "string",
+          "description": "Notice shown when chat is disabled."
+        },
+        "lastCustomerAddedSummary": {
+          "type": "string",
+          "description": "Summary of the latest TO customer batch added by Admin."
+        },
+        "lastCustomerAddedAtMs": {
+          "type": "integer",
+          "description": "Client epoch milliseconds when latest TO addition occurred."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Workspace creation timestamp (written via FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Workspace update timestamp (written via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["ownerId", "title", "memberUids", "connectionMode", "chatDisabled", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Non-PII workspace member directory and live presence status.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Member UID matching document ID."
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Parent workspace ID."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Denormalized bounded list (max 50) of workspace member UIDs for secure list queries."
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Display name shown in team list and chat."
+        },
+        "handle": {
+          "type": "string",
+          "description": "Short non-email handle."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["ADMIN", "VIEWER"],
+          "description": "Member role within workspace."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Avatar URL."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the member has active access."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Online presence heartbeat (written via FieldValue.serverTimestamp())."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Membership creation timestamp (written via FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Membership update timestamp (written via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "workspaceId", "memberUids", "fullName", "handle", "role", "active", "createdAt", "updatedAt"]
+    },
+    "CustomerRecord": {
+      "title": "CustomerRecord",
+      "description": "TO P2TL customer record mapped from the 17-column GSheet/CSV schema.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "description": "Parent workspace ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the admin/owner who created the record."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Denormalized bounded list (max 50) of workspace member UIDs."
+        },
+        "no": { "type": "string" },
+        "idPelanggan": { "type": "string" },
+        "name": { "type": "string" },
+        "address": { "type": "string" },
+        "tarif": { "type": "string" },
+        "daya": { "type": "string" },
+        "gardu": { "type": "string" },
+        "tiang": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "category": { "type": "string" },
+        "merekKwh": { "type": "string" },
+        "nomorKwh": { "type": "string" },
+        "kategoriDlpd": { "type": "string" },
+        "subDlpd": { "type": "string" },
+        "tanggalTerakhirDiperiksa": { "type": "string" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "mapsUrl": { "type": "string" },
+        "housePhotoUrl": { "type": "string" },
+        "notes": { "type": "string" },
+        "geocoded": { "type": "boolean" },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp (written via FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Update timestamp (written via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["workspaceId", "ownerId", "memberUids", "name", "createdAt", "updatedAt"]
+    },
+    "ChatMessageRecord": {
+      "title": "ChatMessageRecord",
+      "description": "Community chat message within a CEKO workspace.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "senderName": { "type": "string" },
+        "senderHandle": { "type": "string" },
+        "senderRole": {
+          "type": "string",
+          "enum": ["ADMIN", "VIEWER"]
+        },
+        "senderPhotoUrl": { "type": "string" },
+        "message": { "type": "string" },
+        "question": { "type": "boolean" },
+        "referencedIdPel": { "type": "string" },
+        "referencedCustomerName": { "type": "string" },
+        "clientTimestampMs": { "type": "integer" },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp (written via FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Update timestamp (written via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["workspaceId", "senderId", "memberUids", "senderName", "senderHandle", "senderRole", "message", "question", "clientTimestampMs", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private authenticated user profiles."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRegistry" },
+      "description": "Trusted global admin UID registry."
+    },
+    "/workspace_invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/WorkspaceInvite" },
+      "description": "Admin-managed team email invitations."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "CEKO shared team or personal workspaces."
+    },
+    "/workspaces/{workspaceId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Non-PII workspace member directory and live presence."
+    },
+    "/workspaces/{workspaceId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/CustomerRecord" },
+      "description": "Online Firestore database of TO P2TL customer rows."
+    },
+    "/workspaces/{workspaceId}/chat_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageRecord" },
+      "description": "Real-time team chat messages within a workspace."
+    }
+  }
+}

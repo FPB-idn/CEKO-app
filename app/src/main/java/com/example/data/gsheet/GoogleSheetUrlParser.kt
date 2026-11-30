@@ -27,7 +27,8 @@ object GoogleSheetUrlParser {
                     rawInput = trimmed,
                     mode = ConnectionMode.PUBLIC_SHEET,
                     spreadsheetId = trimmed,
-                    gid = "0"
+                    gid = "0",
+                    databaseSheetUrl = "https://docs.google.com/spreadsheets/d/$trimmed/edit#gid=0"
                 )
             )
         }
@@ -58,7 +59,8 @@ object GoogleSheetUrlParser {
                     SheetConfig(
                         rawInput = trimmed,
                         mode = ConnectionMode.PUBLIC_SHEET,
-                        publishedCsvUrl = csvUrl
+                        publishedCsvUrl = csvUrl,
+                        databaseSheetUrl = trimmed
                     )
                 )
             }
@@ -72,7 +74,8 @@ object GoogleSheetUrlParser {
                         rawInput = trimmed,
                         mode = ConnectionMode.PUBLIC_SHEET,
                         spreadsheetId = spreadsheetId,
-                        gid = gid
+                        gid = gid,
+                        databaseSheetUrl = trimmed
                     )
                 )
             }

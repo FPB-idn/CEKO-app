@@ -414,18 +414,17 @@ fun PelangganMapApp(
                         composable<AppRoute.Database> {
                             PengaturanSheetScreen(
                                 uiState = uiState,
-                                onInitializeLocalSheet = viewModel::initializeLocalAdminSpreadsheet,
                                 onAddCustomerClick = {
                                     editingCustomer = null
                                     showFormDialog = true
                                 },
+                                onShareDatabaseFile = viewModel::shareCustomerDatabaseFile,
                                 onImportCsv = viewModel::importCsvFromUri,
                                 onExportCsv = viewModel::exportCsvToUri,
-                                onConnectAndSync = { url ->
-                                    viewModel.connectAndSync(url)
+                                onUpdateDatabaseLinks = { sheetUrl, scriptUrl, syncNow, onDone ->
+                                    viewModel.updateDatabaseLinks(sheetUrl, scriptUrl, syncNow, onDone)
                                 },
-                                onRefreshSync = viewModel::refreshSync,
-                                onDisconnect = viewModel::disconnectSheet
+                                onRefreshSync = viewModel::refreshSync
                             )
                         }
 
@@ -443,7 +442,10 @@ fun PelangganMapApp(
                                 onImportAccountDb = viewModel::importAccountDatabaseFromUri,
                                 onConnectAccountSheet = viewModel::connectAccountDatabaseSheet,
                                 onChangeOwnPassword = viewModel::changeOwnPassword,
-                                onConnectAndSyncSheet = { url -> viewModel.connectAndSync(url) },
+                                onUpdateDatabaseLinks = { sheetUrl, scriptUrl, syncNow, onDone ->
+                                    viewModel.updateDatabaseLinks(sheetUrl, scriptUrl, syncNow, onDone)
+                                },
+                                onShareDatabaseFile = viewModel::shareCustomerDatabaseFile,
                                 onRefreshSyncSheet = viewModel::refreshSync,
                                 onPushAllToSheet = viewModel::pushAllCustomersToSheet,
                                 onAddCustomer = {

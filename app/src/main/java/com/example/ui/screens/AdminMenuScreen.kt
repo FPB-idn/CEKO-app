@@ -56,6 +56,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -92,11 +93,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderShared
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.ui.platform.LocalContext
 import com.example.data.gsheet.GoogleSheetsRepository
@@ -137,7 +142,8 @@ fun AdminMenuScreen(
     onImportAccountDb: (Uri) -> Unit,
     onConnectAccountSheet: (String) -> Unit,
     onChangeOwnPassword: (oldPass: String, newPass: String, onDone: () -> Unit) -> Unit,
-    onConnectAndSyncSheet: (String) -> Unit,
+    onUpdateDatabaseLinks: (sheetUrl: String, appsScriptUrl: String, syncNow: Boolean, onDone: () -> Unit) -> Unit,
+    onShareDatabaseFile: () -> Unit,
     onRefreshSyncSheet: () -> Unit,
     onPushAllToSheet: () -> Unit,
     onAddCustomer: () -> Unit,
@@ -197,7 +203,9 @@ fun AdminMenuScreen(
     var sheetSearchQuery by remember { mutableStateOf("") }
     var userSearchQuery by remember { mutableStateOf("") }
     var userFilter by remember { mutableStateOf(UserFilterOption.ALL) }
-    var sheetUrlDraft by remember { mutableStateOf(uiState.config.rawInput) }
+    var isEditingCustomerLink by remember { mutableStateOf(false) }
+    var sheetLinkDraft by remember { mutableStateOf(uiState.config.displayDatabaseLink) }
+    var appsScriptDraft by remember { mutableStateOf(uiState.config.appsScriptUrl) }
     var accountSheetUrlDraft by remember { mutableStateOf(uiState.accountDbConfig.accountAppsScriptUrl) }
     var showAccountCloudConfig by remember { mutableStateOf(false) }
 
@@ -208,9 +216,10 @@ fun AdminMenuScreen(
     var deleteCustomerTarget by remember { mutableStateOf<Customer?>(null) }
     var showChangeOwnPasswordDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(uiState.config.rawInput) {
-        if (uiState.config.rawInput.isNotBlank() && sheetUrlDraft.isBlank()) {
-            sheetUrlDraft = uiState.config.rawInput
+    LaunchedEffect(uiState.config.displayDatabaseLink, uiState.config.appsScriptUrl, isEditingCustomerLink) {
+        if (!isEditingCustomerLink) {
+            sheetLinkDraft = uiState.config.displayDatabaseLink
+            appsScriptDraft = uiState.config.appsScriptUrl
         }
     }
     LaunchedEffect(uiState.accountDbConfig.accountAppsScriptUrl) {
@@ -517,7 +526,7 @@ fun AdminMenuScreen(
             }
 
             if (activeTab == AdminDashboardTab.GSHEET) {
-                // Direct Google Sheet Connection & Sync Panel
+                // Fixed Customer Database File + Admin View/Edit Database Link Card
                 item {
                     Card(
                         shape = MaterialTheme.shapes.large,
@@ -533,25 +542,28 @@ fun AdminMenuScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Pembaruan Langsung Google Sheet",
-                                        style = MaterialTheme.typography.titleMedium
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FolderShared,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
                                     )
-                                    Text(
-                                        text = when (uiState.config.mode) {
-                                            ConnectionMode.APPS_SCRIPT ->
-                                                "Terhubung 2-Arah (Apps Script). Setiap tambah, edit, & hapus langsung memperbarui GSheet."
-                                            ConnectionMode.PUBLIC_SHEET ->
-                                                "Mode Sheet Publik (baca saja). Hubungkan URL Apps Script (/exec) untuk menulis balik ke GSheet."
-                                            ConnectionMode.LOCAL_ADMIN_SHEET ->
-                                                "Menggunakan Spreadsheet Admin lokal. Tempel URL Apps Script (/exec) untuk sinkron ke Google Sheet."
-                                            ConnectionMode.NONE ->
-                                                "Tempel URL Google Sheets atau Apps Script (/exec) untuk menghubungkan database."
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column {
+                                        Text(
+                                            text = "Database Pelanggan Tetap",
+                                            style = MaterialTheme.typography.titleMedium
+                                        )
+                                        Text(
+                                            text = "${uiState.customerDbFileName} • Terkunci (Tidak Dapat Dihapus)",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = onOpenFullDatabaseSetup,
@@ -559,53 +571,26 @@ fun AdminMenuScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Settings,
-                                        contentDescription = "Pengaturan & Template CSV/Apps Script"
+                                        contentDescription = "Pengaturan File & Template"
                                     )
                                 }
                             }
-
-                            OutlinedTextField(
-                                value = sheetUrlDraft,
-                                onValueChange = { sheetUrlDraft = it },
-                                label = { Text("URL Google Sheets / Apps Script (/exec)") },
-                                placeholder = { Text("https://script.google.com/macros/s/.../exec") },
-                                singleLine = true,
-                                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("dashboard_gsheet_url_input")
-                            )
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Button(
-                                    onClick = { onConnectAndSyncSheet(sheetUrlDraft) },
-                                    enabled = sheetUrlDraft.isNotBlank() && uiState.syncState !is SyncUiState.Loading,
+                                OutlinedButton(
+                                    onClick = onShareDatabaseFile,
                                     modifier = Modifier
                                         .weight(1f)
                                         .minimumInteractiveComponentSize()
-                                        .testTag("dashboard_gsheet_sync_button")
+                                        .testTag("dashboard_share_db_file_button")
                                 ) {
-                                    if (uiState.syncState is SyncUiState.Loading) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                            color = MaterialTheme.colorScheme.onPrimary
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Menyinkronkan…")
-                                    } else {
-                                        Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            if (uiState.config.isConnected) "Tarik / Hubungkan" else "Hubungkan GSheet",
-                                            maxLines = 1
-                                        )
-                                    }
+                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Buka / Bagikan File", maxLines = 1)
                                 }
-
                                 if (uiState.config.isWriteEnabled) {
                                     OutlinedButton(
                                         onClick = onPushAllToSheet,
@@ -624,7 +609,7 @@ fun AdminMenuScreen(
                                         }
                                         Text("Dorong ke GSheet", maxLines = 1)
                                     }
-                                } else if (uiState.config.mode == ConnectionMode.PUBLIC_SHEET) {
+                                } else if (uiState.config.hasCloudLink && uiState.config.mode != ConnectionMode.LOCAL_ADMIN_SHEET) {
                                     OutlinedButton(
                                         onClick = onRefreshSyncSheet,
                                         enabled = uiState.syncState !is SyncUiState.Loading,
@@ -635,6 +620,196 @@ fun AdminMenuScreen(
                                         Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text("Muat Ulang", maxLines = 1)
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Link,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Link Database (Khusus Admin)",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                }
+                                if (!isEditingCustomerLink) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            sheetLinkDraft = uiState.config.displayDatabaseLink
+                                            appsScriptDraft = uiState.config.appsScriptUrl
+                                            isEditingCustomerLink = true
+                                        },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("dashboard_edit_link_button")
+                                    ) {
+                                        Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Edit Link")
+                                    }
+                                }
+                            }
+
+                            if (!isEditingCustomerLink) {
+                                val sheetUrl = uiState.config.displayDatabaseLink
+                                val scriptUrl = uiState.config.appsScriptUrl
+
+                                DatabaseLinkReadOnlyBox(
+                                    label = "Link Google Sheets",
+                                    url = sheetUrl,
+                                    emptyText = "Belum ditautkan (aktif memakai file tetap ${uiState.customerDbFileName})",
+                                    onCopy = {
+                                        LocationAndIntentHelper.copyToClipboard(context, "Link Google Sheets", sheetUrl)
+                                    },
+                                    onOpen = {
+                                        LocationAndIntentHelper.openUrlInBrowser(context, sheetUrl)
+                                    },
+                                    copyTag = "dashboard_copy_sheet_link_button",
+                                    openTag = "dashboard_open_sheet_link_button"
+                                )
+
+                                if (scriptUrl.isNotBlank()) {
+                                    DatabaseLinkReadOnlyBox(
+                                        label = "Link Apps Script (/exec)",
+                                        url = scriptUrl,
+                                        emptyText = "",
+                                        onCopy = {
+                                            LocationAndIntentHelper.copyToClipboard(context, "Link Apps Script", scriptUrl)
+                                        },
+                                        onOpen = {
+                                            LocationAndIntentHelper.openUrlInBrowser(context, scriptUrl)
+                                        },
+                                        copyTag = "dashboard_copy_script_link_button",
+                                        openTag = "dashboard_open_script_link_button"
+                                    )
+                                }
+                            } else {
+                                OutlinedTextField(
+                                    value = sheetLinkDraft,
+                                    onValueChange = { sheetLinkDraft = it },
+                                    label = { Text("Link Google Sheets (https://docs.google.com/spreadsheets/d/...)") },
+                                    placeholder = { Text("https://docs.google.com/spreadsheets/d/...") },
+                                    singleLine = true,
+                                    trailingIcon = {
+                                        IconButton(
+                                            onClick = {
+                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                val clipText = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                                if (!clipText.isNullOrBlank()) {
+                                                    sheetLinkDraft = clipText.trim()
+                                                }
+                                            },
+                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        ) {
+                                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Tempel link Google Sheets")
+                                        }
+                                    },
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("dashboard_gsheet_url_input")
+                                )
+
+                                OutlinedTextField(
+                                    value = appsScriptDraft,
+                                    onValueChange = { appsScriptDraft = it },
+                                    label = { Text("Link Apps Script /exec (Opsional 2-Arah)") },
+                                    placeholder = { Text("https://script.google.com/macros/s/.../exec") },
+                                    singleLine = true,
+                                    trailingIcon = {
+                                        IconButton(
+                                            onClick = {
+                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                val clipText = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                                if (!clipText.isNullOrBlank()) {
+                                                    appsScriptDraft = clipText.trim()
+                                                }
+                                            },
+                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        ) {
+                                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Tempel link Apps Script")
+                                        }
+                                    },
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("dashboard_apps_script_url_input")
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            isEditingCustomerLink = false
+                                            sheetLinkDraft = uiState.config.displayDatabaseLink
+                                            appsScriptDraft = uiState.config.appsScriptUrl
+                                        },
+                                        enabled = uiState.syncState !is SyncUiState.Loading,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("dashboard_cancel_link_button")
+                                    ) {
+                                        Text("Batal")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            onUpdateDatabaseLinks(sheetLinkDraft, appsScriptDraft, false) {
+                                                isEditingCustomerLink = false
+                                            }
+                                        },
+                                        enabled = uiState.syncState !is SyncUiState.Loading,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("dashboard_save_link_only_button")
+                                    ) {
+                                        Text("Simpan Link")
+                                    }
+                                }
+
+                                Button(
+                                    onClick = {
+                                        onUpdateDatabaseLinks(sheetLinkDraft, appsScriptDraft, true) {
+                                            isEditingCustomerLink = false
+                                        }
+                                    },
+                                    enabled = uiState.syncState !is SyncUiState.Loading &&
+                                        (sheetLinkDraft.isNotBlank() || appsScriptDraft.isNotBlank()),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("dashboard_gsheet_sync_button")
+                                ) {
+                                    if (uiState.syncState is SyncUiState.Loading) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Menyinkronkan…")
+                                    } else {
+                                        Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Simpan & Sinkronkan")
                                     }
                                 }
                             }

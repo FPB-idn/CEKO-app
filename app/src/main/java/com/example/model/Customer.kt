@@ -108,11 +108,13 @@ enum class ConnectionMode {
 @Serializable
 data class SheetConfig(
     val rawInput: String = "",
-    val mode: ConnectionMode = ConnectionMode.NONE,
+    val mode: ConnectionMode = ConnectionMode.LOCAL_ADMIN_SHEET,
     val spreadsheetId: String = "",
     val gid: String = "0",
     val publishedCsvUrl: String = "",
     val appsScriptUrl: String = "",
+    val databaseSheetUrl: String = "",
+    val isFixedDatabaseLocked: Boolean = true,
     val lastSyncEpochMs: Long = 0L,
     val diagnostics: SheetDiagnostics? = null
 ) {
@@ -124,6 +126,21 @@ data class SheetConfig(
 
     val isAdminEditable: Boolean
         get() = mode == ConnectionMode.LOCAL_ADMIN_SHEET || isWriteEnabled
+
+    val displayDatabaseLink: String
+        get() = when {
+            databaseSheetUrl.isNotBlank() -> databaseSheetUrl
+            spreadsheetId.isNotBlank() -> "https://docs.google.com/spreadsheets/d/$spreadsheetId/edit#gid=${gid.ifBlank { "0" }}"
+            publishedCsvUrl.isNotBlank() -> publishedCsvUrl
+            rawInput.isNotBlank() && !rawInput.contains("/macros/s/") -> rawInput
+            else -> ""
+        }
+
+    val effectiveDisplayLink: String
+        get() = displayDatabaseLink.ifBlank { appsScriptUrl }.ifBlank { rawInput }
+
+    val hasCloudLink: Boolean
+        get() = displayDatabaseLink.isNotBlank() || appsScriptUrl.isNotBlank() || rawInput.isNotBlank()
 }
 
 enum class CustomerSortOption(val label: String) {

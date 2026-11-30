@@ -1738,16 +1738,16 @@ fun EmptyDatabaseStateCard(
                 }
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = if (isAdmin) "Buat atau Hubungkan Spreadsheet" else "Database Belum Terhubung",
+                    text = if (isAdmin) "Database Pelanggan Tetap Siap" else "Data Pelanggan Masih Kosong",
                     style = MaterialTheme.typography.titleLarge
                 )
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = if (isAdmin) {
-                    "Buat Spreadsheet Admin langsung di aplikasi atau hubungkan Google Sheets Anda untuk mengisi geotagging dan foto rumah pelanggan."
+                    "File database tetap (ceko_pelanggan_database.csv) sudah dibuat otomatis. Isi data TO & geotag atau atur link Google Sheets Admin."
                 } else {
-                    "Admin belum mengisi atau menghubungkan spreadsheet pelanggan di perangkat ini. Masuk sebagai Admin untuk mengatur database."
+                    "Database pelanggan tetap aktif, namun Admin belum mengisi atau menyinkronkan data TO. Masuk sebagai Admin untuk mengelola data."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1763,7 +1763,7 @@ fun EmptyDatabaseStateCard(
                 ) {
                     Icon(Icons.Rounded.AddLocationAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Buka Spreadsheet Admin")
+                    Text("Kelola Database & Link")
                 }
             } else {
                 OutlinedButton(
