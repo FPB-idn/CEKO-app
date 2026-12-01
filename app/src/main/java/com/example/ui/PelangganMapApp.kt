@@ -3,7 +3,6 @@ package com.example.ui
 import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -40,9 +39,11 @@ import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.HourglassTop
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.People
@@ -104,6 +105,7 @@ import com.example.ui.components.MarkToStatusDialog
 import com.example.ui.components.SyncStatusDetailDialog
 import com.example.ui.components.TopBarSyncStatusIndicator
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.rememberPhotoPickerActions
 import com.example.ui.navigation.AppRoute
 import com.example.ui.screens.AdminMenuScreen
 import com.example.ui.screens.ChatScreen
@@ -140,8 +142,7 @@ fun PelangganMapApp(
             sqlConfig = uiState.sqlConfig,
             onRetryConnectivity = { viewModel.recheckNetworkConnection() },
             onLogin = viewModel::loginWithUsernameAndPassword,
-            onBootstrapFirstAdmin = viewModel::bootstrapFirstAdmin,
-            onSaveSqlServerConfig = viewModel::updateSqlConfigFromLogin
+            onBootstrapFirstAdmin = viewModel::bootstrapFirstAdmin
         )
         return
     }
@@ -209,10 +210,8 @@ private fun AuthenticatedPelangganShell(
         }
     }
 
-    val viewerAvatarPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) viewModel.updateOwnProfilePhoto(uri)
+    val viewerAvatarActions = rememberPhotoPickerActions(cameraPrefix = "viewer_avatar") { uri ->
+        viewModel.updateOwnProfilePhoto(uri)
     }
 
     val navItems = remember(uiState.isAdmin) {
@@ -317,7 +316,7 @@ private fun AuthenticatedPelangganShell(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "CEKO • ULP CICURUG",
+                                    text = "TOPCER v2.0 • ULP CICURUG",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1
@@ -601,20 +600,32 @@ private fun AuthenticatedPelangganShell(
                         }
                     }
 
-                    OutlinedButton(
-                        onClick = {
-                            viewerAvatarPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .minimumInteractiveComponentSize()
-                            .testTag("viewer_change_avatar_button")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Ubah Foto Profil")
+                        OutlinedButton(
+                            onClick = viewerAvatarActions.captureFromCamera,
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("viewer_camera_avatar_button")
+                        ) {
+                            Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Kamera", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = viewerAvatarActions.pickFromGallery,
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("viewer_change_avatar_button")
+                        ) {
+                            Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Galeri", maxLines = 1)
+                        }
                     }
                 }
             },
@@ -934,7 +945,7 @@ private fun OfflineNetworkBlockerScreen(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "CEKO - Cek TO adalah aplikasi online penuh. Hubungkan perangkat ke Wi-Fi atau data seluler untuk mengakses peta, chat, serta Database Online & SQL.",
+                    text = "TOPCER v2.0 adalah aplikasi online penuh. Hubungkan perangkat ke Wi-Fi atau data seluler untuk mengakses peta, chat, serta Database Online & SQL.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

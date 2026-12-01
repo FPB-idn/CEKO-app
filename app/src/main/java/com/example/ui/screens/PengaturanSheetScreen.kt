@@ -514,7 +514,7 @@ fun PengaturanSheetScreen(
                             value = sqlUrlDraft,
                             onValueChange = { sqlUrlDraft = it },
                             label = { Text("URL Database SQL Online (https://...turso.io atau libsql://...)") },
-                            placeholder = { Text("https://ceko-p2tl-org.turso.io") },
+                            placeholder = { Text("https://topcer-p2tl-org.turso.io") },
                             maxLines = 2,
                             trailingIcon = {
                                 IconButton(
@@ -709,7 +709,7 @@ fun PengaturanSheetScreen(
                             onClick = {
                                 LocationAndIntentHelper.copyToClipboard(
                                     context,
-                                    "Skema DDL SQL CEKO",
+                                    "Skema DDL SQL TOPCER",
                                     OnlineSqlRepository.FULL_SCHEMA_PREVIEW
                                 )
                             },
@@ -757,7 +757,7 @@ fun PengaturanSheetScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Kolom Tabel Customers (17 Kolom)",
+                                    text = "Kolom Tabel Customers (15 Kolom)",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Icon(

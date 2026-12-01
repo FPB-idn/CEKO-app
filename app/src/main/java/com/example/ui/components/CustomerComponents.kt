@@ -1,11 +1,13 @@
 package com.example.ui.components
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -43,6 +45,7 @@ import androidx.compose.material.icons.rounded.Assignment
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -53,6 +56,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Map
@@ -60,7 +64,6 @@ import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Streetview
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Tag
@@ -523,6 +526,133 @@ fun FullScreenPhotoDialog(
     }
 }
 
+class PhotoPickerActions(
+    val pickFromGallery: () -> Unit,
+    val captureFromCamera: () -> Unit
+)
+
+@Composable
+fun rememberPhotoPickerActions(
+    cameraPrefix: String = "cam",
+    onImageSelected: (Uri) -> Unit
+): PhotoPickerActions {
+    val context = LocalContext.current
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onImageSelected(uri)
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val captured = pendingCameraUri
+        pendingCameraUri = null
+        if (success && captured != null) {
+            onImageSelected(captured)
+        }
+    }
+
+    fun launchCameraCapture() {
+        runCatching {
+            val uri = ImageStorageHelper.createCameraCaptureUri(context, cameraPrefix)
+            pendingCameraUri = uri
+            takePictureLauncher.launch(uri)
+        }.onFailure {
+            pendingCameraUri = null
+            Toast.makeText(context, "Kamera tidak tersedia di perangkat ini.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchCameraCapture()
+        } else {
+            Toast.makeText(context, "Izin kamera diperlukan untuk mengambil foto.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    return remember(cameraPrefix) {
+        PhotoPickerActions(
+            pickFromGallery = {
+                galleryLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            captureFromCamera = {
+                val hasPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasPermission) {
+                    launchCameraCapture()
+                } else {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun PhotoSourcePickerDialog(
+    title: String = "Pilih Sumber Foto",
+    onDismiss: () -> Unit,
+    onCamera: () -> Unit,
+    onGallery: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Ambil foto baru langsung menggunakan kamera atau pilih gambar dari galeri perangkat.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onCamera()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("photo_source_camera_button")
+                ) {
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Ambil dari Kamera")
+                }
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onGallery()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("photo_source_gallery_button")
+                ) {
+                    Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Pilih dari Galeri")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal")
+            }
+        }
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CustomerCard(
@@ -637,12 +767,6 @@ fun CustomerCard(
                 }
                 if (customer.garduTiangSummary.isNotBlank()) {
                     InfoPillChip(text = customer.garduTiangSummary)
-                }
-                if (customer.merekKwh.isNotBlank() || customer.nomorKwh.isNotBlank()) {
-                    val kwhText = listOf(customer.merekKwh, customer.nomorKwh)
-                        .filter { it.isNotBlank() }
-                        .joinToString(" • ")
-                    InfoPillChip(text = "KWH: $kwhText", isMono = true)
                 }
                 if (customer.subDlpd.isNotBlank()) {
                     InfoPillChip(text = "Sub DLPD: ${customer.subDlpd}")
@@ -1171,21 +1295,6 @@ fun CustomerDetailBottomSheet(
                 )
             }
 
-            if (customer.merekKwh.isNotBlank() || customer.nomorKwh.isNotBlank()) {
-                DetailInfoRow(
-                    icon = Icons.Rounded.Speed,
-                    label = "Meter KWH (MEREKKWH / NOMORKWH)",
-                    value = listOfNotNull(
-                        customer.merekKwh.takeIf { it.isNotBlank() }?.let { "Merek: $it" },
-                        customer.nomorKwh.takeIf { it.isNotBlank() }?.let { "No. KWH: $it" }
-                    ).joinToString("\n"),
-                    isMono = true,
-                    onCopy = customer.nomorKwh.takeIf { it.isNotBlank() }?.let { noKwh ->
-                        { LocationAndIntentHelper.copyToClipboard(context, "Nomor KWH", noKwh) }
-                    }
-                )
-            }
-
             DetailInfoRow(
                 icon = Icons.Rounded.Assignment,
                 label = "Kategori DLPD & Sub DLPD",
@@ -1626,8 +1735,6 @@ fun CustomerFormDialog(
         mutableStateOf(initialCustomer?.longitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty())
     }
     var housePhotoUrl by remember { mutableStateOf(initialCustomer?.housePhotoUrl.orEmpty()) }
-    var merekKwh by remember { mutableStateOf(initialCustomer?.merekKwh.orEmpty()) }
-    var nomorKwh by remember { mutableStateOf(initialCustomer?.nomorKwh.orEmpty()) }
     var kategoriDlpd by remember {
         mutableStateOf(initialCustomer?.effectiveDlpdCategory.orEmpty().ifBlank { "Normal" })
     }
@@ -1647,36 +1754,32 @@ fun CustomerFormDialog(
         }
     }
 
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                val res = ImageStorageHelper.savePickedImage(
-                    context = context,
-                    sourceUri = uri,
-                    subDir = "house_photos",
-                    fileNamePrefix = "lokasi",
-                    maxDimensionPx = 960
-                )
-                res.onSuccess { saved ->
-                    housePhotoUrl = saved.internalPath
-                    if (saved.exifGeotag != null && latText.isBlank() && lngText.isBlank()) {
-                        latText = String.format(Locale.US, "%.6f", saved.exifGeotag.first)
-                        lngText = String.format(Locale.US, "%.6f", saved.exifGeotag.second)
-                        Toast.makeText(
-                            context,
-                            "Latitude & Longitude otomatis terbaca dari metadata foto!",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }.onFailure { err ->
+    val photoActions = rememberPhotoPickerActions(cameraPrefix = "lokasi") { uri ->
+        scope.launch {
+            val res = ImageStorageHelper.savePickedImage(
+                context = context,
+                sourceUri = uri,
+                subDir = "house_photos",
+                fileNamePrefix = "lokasi",
+                maxDimensionPx = 960
+            )
+            res.onSuccess { saved ->
+                housePhotoUrl = saved.internalPath
+                if (saved.exifGeotag != null && latText.isBlank() && lngText.isBlank()) {
+                    latText = String.format(Locale.US, "%.6f", saved.exifGeotag.first)
+                    lngText = String.format(Locale.US, "%.6f", saved.exifGeotag.second)
                     Toast.makeText(
                         context,
-                        err.message ?: "Gagal menyimpan foto lokasi.",
+                        "Latitude & Longitude otomatis terbaca dari metadata foto!",
                         Toast.LENGTH_SHORT
                     ).show()
                 }
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    err.message ?: "Gagal menyimpan foto lokasi.",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -1732,26 +1835,33 @@ fun CustomerFormDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
+                        onClick = photoActions.captureFromCamera,
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("form_camera_house_photo_button")
+                    ) {
+                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Kamera", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = photoActions.pickFromGallery,
                         modifier = Modifier
                             .weight(1f)
                             .minimumInteractiveComponentSize()
                             .testTag("form_pick_house_photo_button")
                     ) {
-                        Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (housePhotoUrl.isBlank()) "Pilih Foto Lokasi" else "Ganti Foto")
+                        Text("Galeri", maxLines = 1)
                     }
                     if (housePhotoUrl.isNotBlank()) {
                         TextButton(
                             onClick = { housePhotoUrl = "" },
                             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
                         ) {
-                            Text("Hapus Foto")
+                            Text("Hapus")
                         }
                     }
                 }
@@ -1858,33 +1968,6 @@ fun CustomerFormDialog(
                         onValueChange = { tiang = it },
                         label = { Text("Tiang") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                // Merek KWH & Nomor KWH
-                Text(
-                    text = "Meter KWH",
-                    style = MaterialTheme.typography.labelLarge
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = merekKwh,
-                        onValueChange = { merekKwh = it },
-                        label = { Text("MEREKKWH") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = nomorKwh,
-                        onValueChange = { nomorKwh = it },
-                        label = { Text("NOMORKWH") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFontFamily),
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -2067,8 +2150,6 @@ fun CustomerFormDialog(
                             phone = initialCustomer?.phone.orEmpty(),
                             email = initialCustomer?.email.orEmpty(),
                             category = cleanDlpd,
-                            merekKwh = merekKwh.trim(),
-                            nomorKwh = nomorKwh.trim(),
                             kategoriDlpd = cleanDlpd,
                             subDlpd = subDlpd.trim(),
                             tanggalTerakhirDiperiksa = tanggalDiperiksa.trim(),

@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -33,13 +32,10 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -47,7 +43,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -57,7 +52,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -91,7 +85,6 @@ fun LoginScreen(
     onRetryConnectivity: () -> Unit,
     onLogin: (username: String, password: String, rememberMe: Boolean) -> Unit,
     onBootstrapFirstAdmin: (fullName: String, username: String, password: String) -> Unit,
-    onSaveSqlServerConfig: (endpointUrl: String, authToken: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var username by remember { mutableStateOf("") }
@@ -106,21 +99,6 @@ fun LoginScreen(
     var adminConfirmPassword by remember { mutableStateOf("") }
     var showAdminPassword by remember { mutableStateOf(false) }
     var localValidationError by remember { mutableStateOf<String?>(null) }
-
-    // Optional Online SQL Server settings before login (for devices without baked Secrets)
-    var showSqlServerSection by remember { mutableStateOf(false) }
-    var sqlUrlDraft by remember { mutableStateOf(sqlConfig.endpointUrl) }
-    var sqlTokenDraft by remember { mutableStateOf(sqlConfig.authToken) }
-    var showSqlToken by remember { mutableStateOf(false) }
-
-    LaunchedEffect(sqlConfig.endpointUrl, sqlConfig.authToken) {
-        if (sqlUrlDraft.isBlank() && sqlConfig.endpointUrl.isNotBlank()) {
-            sqlUrlDraft = sqlConfig.endpointUrl
-        }
-        if (sqlTokenDraft.isBlank() && sqlConfig.authToken.isNotBlank()) {
-            sqlTokenDraft = sqlConfig.authToken
-        }
-    }
 
     val effectiveError = localValidationError ?: authError
 
@@ -155,7 +133,7 @@ fun LoginScreen(
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.ic_ceko_logo),
-                    contentDescription = "Logo CEKO - Cek TO",
+                    contentDescription = "Logo TOPCER v2.0",
                     modifier = Modifier
                         .size(56.dp)
                         .clip(RoundedCornerShape(14.dp))
@@ -163,7 +141,7 @@ fun LoginScreen(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = "CEKO - Cek TO",
+                        text = "TOPCER v2.0",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground
                     )
@@ -207,14 +185,14 @@ fun LoginScreen(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = if (hasAnyAdmin) "Masuk Akun CEKO" else "Aktivasi Admin Pertama",
+                                text = if (hasAnyAdmin) "Masuk Akun TOPCER" else "Aktivasi Admin Pertama",
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
                                 text = when {
                                     !isOnline -> "Membutuhkan koneksi jaringan aktif"
-                                    sqlConfig.isConfigured -> "Terhubung ke Database SQL Online"
-                                    else -> "Jaringan aktif • Login Username & Password"
+                                    sqlConfig.isConfigured -> "Terhubung otomatis ke Database SQL Online"
+                                    else -> "Jaringan aktif • Token database SQL belum terpasang"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isOnline) MaterialTheme.colorScheme.onSurfaceVariant
@@ -225,7 +203,7 @@ fun LoginScreen(
 
                     Image(
                         painter = painterResource(id = R.drawable.img_gsheet_map_hero),
-                        contentDescription = "Ilustrasi peta dan database pelanggan CEKO",
+                        contentDescription = "Ilustrasi peta dan database pelanggan TOPCER v2.0",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -560,92 +538,6 @@ fun LoginScreen(
                                 Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("Buat Admin & Masuk", fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                    // Collapsible Server SQL Online connection (for linking existing Turso/LibSQL DB before login)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { showSqlServerSection = !showSqlServerSection }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.Storage,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (sqlConfig.isConfigured) {
-                                    "Server SQL Online Terhubung"
-                                } else {
-                                    "Hubungkan Server SQL Online"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        Icon(
-                            imageVector = if (showSqlServerSection) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = if (showSqlServerSection) "Tutup pengaturan server SQL" else "Buka pengaturan server SQL",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    AnimatedVisibility(visible = showSqlServerSection) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "Jika perangkat baru belum terhubung ke database SQL tim, masukkan URL & Auth Token LibSQL/Turso untuk memuat daftar akun User & Admin.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            OutlinedTextField(
-                                value = sqlUrlDraft,
-                                onValueChange = { sqlUrlDraft = it },
-                                label = { Text("URL SQL Online (https:// / libsql://)") },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("login_sql_url_input")
-                            )
-                            OutlinedTextField(
-                                value = sqlTokenDraft,
-                                onValueChange = { sqlTokenDraft = it },
-                                label = { Text("Auth Token SQL Online") },
-                                trailingIcon = {
-                                    IconButton(onClick = { showSqlToken = !showSqlToken }) {
-                                        Icon(
-                                            imageVector = if (showSqlToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                            contentDescription = if (showSqlToken) "Sembunyikan token" else "Tampilkan token"
-                                        )
-                                    }
-                                },
-                                visualTransformation = if (showSqlToken) VisualTransformation.None else PasswordVisualTransformation(),
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("login_sql_token_input")
-                            )
-                            OutlinedButton(
-                                onClick = { onSaveSqlServerConfig(sqlUrlDraft, sqlTokenDraft) },
-                                enabled = isOnline && !isLoading && sqlUrlDraft.isNotBlank() && sqlTokenDraft.isNotBlank(),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("login_connect_sql_button")
-                            ) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Hubungkan & Cek Akun SQL")
                             }
                         }
                     }

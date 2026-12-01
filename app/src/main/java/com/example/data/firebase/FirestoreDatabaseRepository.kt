@@ -69,7 +69,7 @@ class FirestoreDatabaseRepository(
         val uid = user.uid
         val emailLower = user.email?.trim()?.lowercase(Locale.US).orEmpty().ifBlank { "$uid@google.user" }
         val displayName = user.displayName?.trim()?.takeIf { it.isNotBlank() }
-            ?: emailLower.substringBefore("@").ifBlank { "Pengguna CEKO" }
+            ?: emailLower.substringBefore("@").ifBlank { "Pengguna TOPCER" }
         val photoUrl = user.photoUrl?.toString().orEmpty().take(1000)
         val handle = sanitizeHandle(emailLower.substringBefore("@"), uid)
         val bootstrappedAdmin = isCurrentBootstrappedAdmin()
@@ -296,7 +296,7 @@ class FirestoreDatabaseRepository(
         val wsId = "ws_${toSafeDocId(uid)}"
         val emailLower = user.email?.trim()?.lowercase(Locale.US).orEmpty()
         val displayName = user.displayName?.trim()?.takeIf { it.isNotBlank() }
-            ?: emailLower.substringBefore("@").ifBlank { "Pengguna CEKO" }
+            ?: emailLower.substringBefore("@").ifBlank { "Pengguna TOPCER" }
         val photoUrl = user.photoUrl?.toString().orEmpty().take(1000)
         val handle = sanitizeHandle(emailLower.substringBefore("@"), uid)
 
@@ -307,7 +307,7 @@ class FirestoreDatabaseRepository(
                 wsRef.set(
                     mapOf(
                         "ownerId" to uid,
-                        "title" to "CEKO - Workspace Saya",
+                        "title" to "TOPCER v2.0 - Workspace Saya",
                         "memberUids" to listOf(uid),
                         "invitedEmails" to emptyList<String>(),
                         "sheetUrl" to "",

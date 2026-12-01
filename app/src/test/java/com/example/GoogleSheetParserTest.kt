@@ -92,7 +92,7 @@ class GoogleSheetParserTest {
     }
 
     @Test
-    fun parseAndExport_plnDlpdSchema_preservesAll17Columns() {
+    fun parseAndExport_plnDlpdSchema_preservesAll15Columns_andIgnoresLegacyMeterColumns() {
         val csv = """
             NO,IDPELANGGAN,Nama,Alamat,Tarif,Daya,Gardu,Tiang,Latitude,Longitude,Foto lokasi,MEREKKWH,NOMORKWH,kategori DLPD,Sub DLPD,Tanggal Terakhir diperiksa,Keterangan tambahan
             1,531234567890,Budi Santoso,"Jl. Merdeka No. 12, Bandung",R1,1300,GD-014,T-08,-6.9175,107.6191,https://drive.google.com/file/d/foto1/view,Itron,14235678901,KWH Macet,Angka Tetap 3 Bulan,2026-11-29,Perlu penggantian meter
@@ -115,19 +115,20 @@ class GoogleSheetParserTest {
         assertEquals(-6.9175, c.latitude!!, 0.0001)
         assertEquals(107.6191, c.longitude!!, 0.0001)
         assertEquals("https://drive.google.com/file/d/foto1/view", c.housePhotoUrl)
-        assertEquals("Itron", c.merekKwh)
-        assertEquals("14235678901", c.nomorKwh)
         assertEquals("KWH Macet", c.kategoriDlpd)
         assertEquals("Angka Tetap 3 Bulan", c.subDlpd)
         assertEquals("2026-11-29", c.tanggalTerakhirDiperiksa)
         assertEquals("Perlu penggantian meter", c.notes)
+        assertTrue(!c.extraFields.containsKey("MEREKKWH"))
+        assertTrue(!c.extraFields.containsKey("NOMORKWH"))
 
         val exported = CsvParser.exportCustomersToCsv(customers)
-        val (roundTrip, _) = CsvParser.parseCustomersCsv(exported)
+        assertTrue(!exported.contains("MEREKKWH"))
+        assertTrue(!exported.contains("NOMORKWH"))
+        val (roundTrip, roundTripDiag) = CsvParser.parseCustomersCsv(exported)
         assertEquals(1, roundTrip.size)
+        assertEquals(15, roundTripDiag.detectedHeaders.size)
         assertEquals(c.idPelanggan, roundTrip[0].idPelanggan)
-        assertEquals(c.merekKwh, roundTrip[0].merekKwh)
-        assertEquals(c.nomorKwh, roundTrip[0].nomorKwh)
         assertEquals(c.kategoriDlpd, roundTrip[0].kategoriDlpd)
         assertEquals(c.subDlpd, roundTrip[0].subDlpd)
         assertEquals(c.tanggalTerakhirDiperiksa, roundTrip[0].tanggalTerakhirDiperiksa)

@@ -18,8 +18,6 @@ object CsvParser {
         "Latitude",
         "Longitude",
         "Foto lokasi",
-        "MEREKKWH",
-        "NOMORKWH",
         "kategori DLPD",
         "Sub DLPD",
         "Tanggal Terakhir diperiksa",
@@ -91,8 +89,6 @@ object CsvParser {
                 latStr,
                 lngStr,
                 c.housePhotoUrl,
-                c.merekKwh,
-                c.nomorKwh,
                 c.effectiveDlpdCategory,
                 c.subDlpd,
                 c.tanggalTerakhirDiperiksa,
@@ -125,8 +121,6 @@ object CsvParser {
         var phone = ""
         var email = ""
         var category = ""
-        var merekKwh = ""
-        var nomorKwh = ""
         var kategoriDlpd = ""
         var subDlpd = ""
         var tanggalTerakhirDiperiksa = ""
@@ -158,8 +152,7 @@ object CsvParser {
                 key in KATEGORI_DLPD_KEYS && kategoriDlpd.isBlank() -> kategoriDlpd = value
                 key in SUB_DLPD_KEYS && subDlpd.isBlank() -> subDlpd = value
                 key in TANGGAL_PERIKSA_KEYS && tanggalTerakhirDiperiksa.isBlank() -> tanggalTerakhirDiperiksa = value
-                key in MEREK_KWH_KEYS && merekKwh.isBlank() -> merekKwh = value
-                key in NOMOR_KWH_KEYS && nomorKwh.isBlank() -> nomorKwh = value
+                key in LEGACY_IGNORED_METER_KEYS -> Unit
                 key in CATEGORY_KEYS && category.isBlank() -> category = value
                 key in LAT_KEYS && latRaw.isNullOrBlank() -> latRaw = value
                 key in LNG_KEYS && lngRaw.isNullOrBlank() -> lngRaw = value
@@ -171,7 +164,7 @@ object CsvParser {
             }
         }
 
-        if (name.isBlank() && idPelanggan.isBlank() && address.isBlank() && nomorKwh.isBlank()) {
+        if (name.isBlank() && idPelanggan.isBlank() && address.isBlank()) {
             return null
         }
 
@@ -198,8 +191,6 @@ object CsvParser {
             phone = phone,
             email = email,
             category = resolvedCategory,
-            merekKwh = merekKwh,
-            nomorKwh = nomorKwh,
             kategoriDlpd = kategoriDlpd.ifBlank { resolvedCategory },
             subDlpd = subDlpd,
             tanggalTerakhirDiperiksa = tanggalTerakhirDiperiksa,
@@ -306,8 +297,10 @@ object CsvParser {
     private val DAYA_KEYS = setOf("daya", "power", "va", "daya va", "kapasitas")
     private val GARDU_KEYS = setOf("gardu", "kode gardu", "no gardu", "nama gardu")
     private val TIANG_KEYS = setOf("tiang", "kode tiang", "no tiang", "nomor tiang")
-    private val MEREK_KWH_KEYS = setOf("merekkwh", "merek kwh", "merk kwh", "merek meter", "merk meter")
-    private val NOMOR_KWH_KEYS = setOf("nomorkwh", "nomor kwh", "no kwh", "no meter", "nomor meter", "id meter")
+    private val LEGACY_IGNORED_METER_KEYS = setOf(
+        "merekkwh", "merek kwh", "merk kwh", "merek meter", "merk meter",
+        "nomorkwh", "nomor kwh", "no kwh", "no meter", "nomor meter", "id meter"
+    )
     private val KATEGORI_DLPD_KEYS = setOf("kategori dlpd", "dlpd", "kat dlpd", "jenis dlpd")
     private val SUB_DLPD_KEYS = setOf("sub dlpd", "subdlpd", "sub kategori dlpd")
     private val TANGGAL_PERIKSA_KEYS = setOf(

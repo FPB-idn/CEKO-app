@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
@@ -37,12 +38,14 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PinDrop
 import androidx.compose.material.icons.rounded.Search
@@ -82,6 +85,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -92,13 +96,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.model.ChatMessage
 import com.example.model.Customer
 import com.example.model.UserAccount
 import com.example.model.UserRole
 import com.example.ui.CustomerUiState
+import com.example.ui.components.FullScreenPhotoDialog
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.rememberPhotoPickerActions
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.util.ImageStorageHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -116,7 +124,7 @@ private val HighlightMentionRegex = Regex("""@[a-zA-Z0-9._-]{3,32}""")
 @Composable
 fun ChatScreen(
     uiState: CustomerUiState,
-    onSendMessage: (text: String, isQuestion: Boolean, referencedCustomer: Customer?, replyTo: ChatMessage?) -> Unit,
+    onSendMessage: (text: String, isQuestion: Boolean, referencedCustomer: Customer?, replyTo: ChatMessage?, imageUri: Uri?) -> Unit,
     onToggleChatDisabled: (Boolean) -> Unit,
     onClearAllChat: () -> Unit,
     onRefreshChat: () -> Unit,
@@ -132,10 +140,16 @@ fun ChatScreen(
     var messageDraft by remember { mutableStateOf("") }
     var isQuestion by remember { mutableStateOf(false) }
     var attachedCustomer by remember { mutableStateOf<Customer?>(null) }
+    var attachedImageUri by remember { mutableStateOf<Uri?>(null) }
     var replyingTo by remember { mutableStateOf<ChatMessage?>(null) }
     var showCustomerPicker by remember { mutableStateOf(false) }
     var showOnlineUsersExpanded by remember { mutableStateOf(false) }
     var showClearChatConfirm by remember { mutableStateOf(false) }
+    var fullScreenChatImageUrl by remember { mutableStateOf<String?>(null) }
+
+    val photoActions = rememberPhotoPickerActions(cameraPrefix = "chat") { uri ->
+        attachedImageUri = uri
+    }
 
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
@@ -427,6 +441,9 @@ fun ChatScreen(
                     val messageIndexById = remember(uiState.chatMessages) {
                         uiState.chatMessages.mapIndexed { idx, m -> m.id to idx }.toMap()
                     }
+                    val senderPhotoById = remember(uiState.users) {
+                        uiState.users.associate { it.id to it.profilePhotoUri }
+                    }
 
                     LazyColumn(
                         state = listState,
@@ -443,8 +460,11 @@ fun ChatScreen(
                             val isMe = msg.senderId == uiState.currentUser?.id ||
                                 msg.senderUsername.equals(uiState.currentUser?.username, ignoreCase = true)
                             val linkedCustomer = referencedCustomersByKey[msg.referencedIdPel.trim().lowercase()]
+                            val resolvedAvatar = senderPhotoById[msg.senderId]?.takeIf { it.isNotBlank() }
+                                ?: msg.senderPhotoUri
                             SwipeableReplyChatBubble(
                                 message = msg,
+                                senderPhotoUri = resolvedAvatar,
                                 isMe = isMe,
                                 canReply = canSend,
                                 onReply = {
@@ -458,7 +478,8 @@ fun ChatScreen(
                                         }
                                     }
                                 },
-                                onReferenceClick = linkedCustomer?.let { c -> { onOpenCustomerDetail(c) } }
+                                onReferenceClick = linkedCustomer?.let { c -> { onOpenCustomerDetail(c) } },
+                                onImageClick = { imgUrl -> fullScreenChatImageUrl = imgUrl }
                             )
                         }
                     }
@@ -571,7 +592,9 @@ fun ChatScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = target.message,
+                                            text = target.message.ifBlank {
+                                                if (target.imageUrl.isNotBlank()) "📷 Foto" else ""
+                                            },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
@@ -585,6 +608,59 @@ fun ChatScreen(
                                         Icon(
                                             imageVector = Icons.Rounded.Close,
                                             contentDescription = "Batalkan balasan",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = attachedImageUri != null) {
+                        attachedImageUri?.let { uri ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                                    .testTag("chat_image_preview_bar")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    AsyncImage(
+                                        model = uri,
+                                        contentDescription = "Pratinjau foto chat",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Foto siap dikirim",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "Tambahkan keterangan atau langsung tekan Kirim",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { attachedImageUri = null },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Hapus foto terlampir",
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
@@ -674,8 +750,36 @@ fun ChatScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        IconButton(
+                            onClick = photoActions.captureFromCamera,
+                            enabled = canSend,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_camera_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CameraAlt,
+                                contentDescription = "Ambil foto dari kamera",
+                                tint = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        IconButton(
+                            onClick = photoActions.pickFromGallery,
+                            enabled = canSend,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_gallery_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = "Pilih gambar dari galeri",
+                                tint = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
                         OutlinedTextField(
                             value = messageDraft,
                             onValueChange = { messageDraft = it },
@@ -683,7 +787,7 @@ fun ChatScreen(
                             placeholder = {
                                 Text(
                                     if (!canSend) "Chat dinonaktifkan sementara oleh Admin"
-                                    else "Tulis pesan, ketik @nama, atau geser kanan untuk balas…"
+                                    else "Tulis pesan, @nama, atau kirim foto…"
                                 )
                             },
                             maxLines = 3,
@@ -699,15 +803,22 @@ fun ChatScreen(
 
                         FilledIconButton(
                             onClick = {
-                                if (messageDraft.isNotBlank()) {
-                                    onSendMessage(messageDraft, isQuestion, attachedCustomer, replyingTo)
+                                if (messageDraft.isNotBlank() || attachedImageUri != null) {
+                                    onSendMessage(
+                                        messageDraft,
+                                        isQuestion,
+                                        attachedCustomer,
+                                        replyingTo,
+                                        attachedImageUri
+                                    )
                                     messageDraft = ""
                                     isQuestion = false
                                     attachedCustomer = null
+                                    attachedImageUri = null
                                     replyingTo = null
                                 }
                             },
-                            enabled = canSend && messageDraft.isNotBlank(),
+                            enabled = canSend && (messageDraft.isNotBlank() || attachedImageUri != null),
                             colors = IconButtonDefaults.filledIconButtonColors(
                                 containerColor = MaterialTheme.colorScheme.primary,
                                 contentColor = MaterialTheme.colorScheme.onPrimary
@@ -726,6 +837,14 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    fullScreenChatImageUrl?.let { imgUrl ->
+        FullScreenPhotoDialog(
+            imagePathOrUrl = imgUrl,
+            title = "Foto Chat Tim",
+            onDismiss = { fullScreenChatImageUrl = null }
+        )
     }
 
     if (showCustomerPicker) {
@@ -832,11 +951,13 @@ private fun PresenceUserChip(
 @Composable
 private fun SwipeableReplyChatBubble(
     message: ChatMessage,
+    senderPhotoUri: String,
     isMe: Boolean,
     canReply: Boolean,
     onReply: () -> Unit,
     onQuotedMessageClick: (String) -> Unit,
-    onReferenceClick: (() -> Unit)?
+    onReferenceClick: (() -> Unit)?,
+    onImageClick: (String) -> Unit
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -903,11 +1024,13 @@ private fun SwipeableReplyChatBubble(
         ) {
             ChatMessageBubble(
                 message = message,
+                senderPhotoUri = senderPhotoUri,
                 isMe = isMe,
                 canReply = canReply,
                 onReply = onReply,
                 onQuotedMessageClick = onQuotedMessageClick,
-                onReferenceClick = onReferenceClick
+                onReferenceClick = onReferenceClick,
+                onImageClick = onImageClick
             )
         }
     }
@@ -916,11 +1039,13 @@ private fun SwipeableReplyChatBubble(
 @Composable
 private fun ChatMessageBubble(
     message: ChatMessage,
+    senderPhotoUri: String,
     isMe: Boolean,
     canReply: Boolean,
     onReply: () -> Unit,
     onQuotedMessageClick: (String) -> Unit,
-    onReferenceClick: (() -> Unit)?
+    onReferenceClick: (() -> Unit)?,
+    onImageClick: (String) -> Unit
 ) {
     val isSenderAdmin = message.senderRole == UserRole.ADMIN
     val formattedTime = remember(message.timestampMs) {
@@ -929,6 +1054,9 @@ private fun ChatMessageBubble(
     val mentionColor = MaterialTheme.colorScheme.primary
     val annotatedBody = remember(message.message, mentionColor) {
         buildMentionAnnotatedText(message.message, mentionColor)
+    }
+    val attachedImageModel = remember(message.imageUrl) {
+        ImageStorageHelper.resolveDisplayImageModel(message.imageUrl)
     }
 
     Row(
@@ -939,7 +1067,7 @@ private fun ChatMessageBubble(
         if (!isMe) {
             UserAvatar(
                 fullName = message.senderName,
-                profilePhotoUri = message.senderPhotoUri,
+                profilePhotoUri = senderPhotoUri,
                 isAdmin = isSenderAdmin,
                 size = 32.dp
             )
@@ -1076,12 +1204,28 @@ private fun ChatMessageBubble(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = annotatedBody,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (isMe) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-                )
+                if (attachedImageModel != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    AsyncImage(
+                        model = attachedImageModel,
+                        contentDescription = "Foto dari ${message.senderName}",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 120.dp, max = 230.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onImageClick(message.imageUrl) }
+                    )
+                }
+
+                if (message.message.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = annotatedBody,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (isMe) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                    )
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,

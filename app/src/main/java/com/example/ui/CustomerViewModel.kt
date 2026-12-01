@@ -258,8 +258,6 @@ class CustomerViewModel(
                     c.daya.contains(query, ignoreCase = true) ||
                     c.gardu.contains(query, ignoreCase = true) ||
                     c.tiang.contains(query, ignoreCase = true) ||
-                    c.merekKwh.contains(query, ignoreCase = true) ||
-                    c.nomorKwh.contains(query, ignoreCase = true) ||
                     c.effectiveDlpdCategory.contains(query, ignoreCase = true) ||
                     c.subDlpd.contains(query, ignoreCase = true) ||
                     c.tanggalTerakhirDiperiksa.contains(query, ignoreCase = true) ||
@@ -453,6 +451,15 @@ class CustomerViewModel(
                     if (remoteUsers.isNotEmpty()) {
                         persistUsersLocally(remoteUsers)
                     }
+                    val counts = sqlRepo.fetchTableCounts(sqlCfg).getOrNull()
+                    if (counts != null) {
+                        sqlPrefsStore.saveSyncStats(
+                            adminsCount = counts.adminsCount,
+                            usersCount = counts.usersCount,
+                            customersCount = counts.customersCount,
+                            statusMessage = "Terhubung otomatis ke Turso SQL (${counts.usersCount} user, ${counts.customersCount} TO)"
+                        )
+                    }
                 }.onFailure { err ->
                     // Surface endpoint error only if no local accounts exist yet
                     if (accountDbStore.accountsFlow.value.isEmpty()) {
@@ -494,58 +501,6 @@ class CustomerViewModel(
         }
     }
 
-    fun updateSqlConfigFromLogin(endpointUrl: String, authToken: String) {
-        if (!requireOnline()) return
-        val cleanUrl = endpointUrl.trim()
-        val cleanToken = authToken.trim()
-        val urlValidation = runCatching { sqlRepo.normalizePipelineUrl(cleanUrl) }
-        if (cleanUrl.isBlank() || cleanToken.isBlank() || urlValidation.isFailure) {
-            transientState.update {
-                it.copy(
-                    authError = urlValidation.exceptionOrNull()?.message
-                        ?: "Isi URL Database SQL Online (https:// atau libsql://) dan Auth Token."
-                )
-            }
-            return
-        }
-        viewModelScope.launch {
-            transientState.update { it.copy(isAuthLoading = true, authError = null) }
-            sqlPrefsStore.saveCredentials(cleanUrl, cleanToken)
-            val cfg = sqlPrefsStore.sqlConfigFlow.first()
-            sqlRepo.fetchUsersFromSql(cfg).fold(
-                onSuccess = { remoteUsers ->
-                    if (remoteUsers.isNotEmpty()) {
-                        persistUsersLocally(remoteUsers)
-                    }
-                    val counts = sqlRepo.fetchTableCounts(cfg).getOrNull()
-                    if (counts != null) {
-                        sqlPrefsStore.saveSyncStats(
-                            adminsCount = counts.adminsCount,
-                            usersCount = counts.usersCount,
-                            customersCount = counts.customersCount,
-                            statusMessage = "Terhubung ke SQL Online (${counts.usersCount} user, ${counts.customersCount} TO)"
-                        )
-                    }
-                    transientState.update {
-                        it.copy(
-                            isAuthLoading = false,
-                            authError = null,
-                            snackbarMessage = "Server SQL Online terhubung (${remoteUsers.size} akun terdaftar)."
-                        )
-                    }
-                },
-                onFailure = { err ->
-                    transientState.update {
-                        it.copy(
-                            isAuthLoading = false,
-                            authError = err.localizedMessage ?: "Gagal terhubung ke server SQL Online."
-                        )
-                    }
-                }
-            )
-        }
-    }
-
     fun loginWithUsernameAndPassword(
         rawUsername: String,
         rawPassword: String,
@@ -553,7 +508,7 @@ class CustomerViewModel(
     ) {
         if (!networkMonitor.checkConnectivityNow()) {
             transientState.update {
-                it.copy(authError = "Membutuhkan koneksi jaringan aktif untuk masuk ke CEKO.")
+                it.copy(authError = "Membutuhkan koneksi jaringan aktif untuk masuk ke TOPCER v2.0.")
             }
             return
         }
@@ -1133,7 +1088,7 @@ class CustomerViewModel(
                                 customers = customers,
                                 chatMessages = chats,
                                 includeAccounts = true,
-                                sourceComment = "Database Online CEKO (${customers.size} TO)"
+                                sourceComment = "Database Online TOPCER v2.0 (${customers.size} TO)"
                             )
                         }
                     } ?: throw IllegalStateException("Tidak dapat menulis file .sql.")
@@ -1474,31 +1429,36 @@ class CustomerViewModel(
         if (!requireOnline()) return
         val me = uiState.value.currentUser ?: return
         viewModelScope.launch {
-            val saved = ImageStorageHelper.savePickedImage(
+            val encodedResult = ImageStorageHelper.encodeImageToDataUri(
+                context = getApplication(),
+                sourceUri = imageUri,
+                maxDimensionPx = 280,
+                quality = 72
+            )
+            val resolvedPhoto = encodedResult.getOrNull() ?: ImageStorageHelper.savePickedImage(
                 context = getApplication(),
                 sourceUri = imageUri,
                 subDir = "avatars",
                 fileNamePrefix = "avatar_${me.id}",
                 maxDimensionPx = 384
-            )
-            saved.fold(
-                onSuccess = { res ->
-                    val updated = me.copy(profilePhotoUri = res.internalPath)
-                    val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
-                    if (sqlCfg.isConfigured) {
-                        sqlRepo.syncSingleUserAndAdmin(
-                            config = sqlCfg,
-                            workspaceId = CustomerUiState.DEFAULT_WORKSPACE_ID,
-                            record = updated.toSqlRecord(grantedBy = me.id)
-                        )
-                    }
-                    persistUsersLocally(upsertUserInList(accountDbStore.accountsFlow.value, updated))
-                    showSnackbar("Foto profil Anda berhasil diperbarui.")
-                },
-                onFailure = { err ->
-                    showSnackbar(err.message ?: "Gagal memperbarui foto profil.")
-                }
-            )
+            ).getOrNull()?.internalPath
+
+            if (resolvedPhoto.isNullOrBlank()) {
+                showSnackbar(encodedResult.exceptionOrNull()?.message ?: "Gagal memperbarui foto profil.")
+                return@launch
+            }
+
+            val updated = me.copy(profilePhotoUri = resolvedPhoto)
+            val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+            if (sqlCfg.isConfigured) {
+                sqlRepo.syncSingleUserAndAdmin(
+                    config = sqlCfg,
+                    workspaceId = CustomerUiState.DEFAULT_WORKSPACE_ID,
+                    record = updated.toSqlRecord(grantedBy = me.id)
+                )
+            }
+            persistUsersLocally(upsertUserInList(accountDbStore.accountsFlow.value, updated))
+            showSnackbar("Foto profil Anda berhasil diperbarui.")
         }
     }
 
@@ -1531,14 +1491,24 @@ class CustomerViewModel(
         viewModelScope.launch {
             var resolvedPhoto = target.profilePhotoUri
             if (newPhotoUri != null) {
-                ImageStorageHelper.savePickedImage(
+                val encoded = ImageStorageHelper.encodeImageToDataUri(
                     context = getApplication(),
                     sourceUri = newPhotoUri,
-                    subDir = "avatars",
-                    fileNamePrefix = "avatar_${target.id}",
-                    maxDimensionPx = 384
-                ).onSuccess { res ->
-                    resolvedPhoto = res.internalPath
+                    maxDimensionPx = 280,
+                    quality = 72
+                ).getOrNull()
+                if (!encoded.isNullOrBlank()) {
+                    resolvedPhoto = encoded
+                } else {
+                    ImageStorageHelper.savePickedImage(
+                        context = getApplication(),
+                        sourceUri = newPhotoUri,
+                        subDir = "avatars",
+                        fileNamePrefix = "avatar_${target.id}",
+                        maxDimensionPx = 384
+                    ).onSuccess { res ->
+                        resolvedPhoto = res.internalPath
+                    }
                 }
             }
             val nextHash = if (newPassword.isNotBlank()) {
@@ -2046,12 +2016,13 @@ class CustomerViewModel(
         rawText: String,
         isQuestion: Boolean,
         referencedCustomer: Customer?,
-        replyTo: ChatMessage? = null
+        replyTo: ChatMessage? = null,
+        imageUri: Uri? = null
     ) {
         if (!requireOnline()) return
         val sender = uiState.value.currentUser ?: return
         val cleanText = rawText.trim()
-        if (cleanText.isBlank()) return
+        if (cleanText.isBlank() && imageUri == null) return
 
         if (uiState.value.chatConfig.isChatDisabled && sender.role != UserRole.ADMIN) {
             showSnackbar("Chat sedang dinonaktifkan sementara oleh Admin.")
@@ -2066,7 +2037,26 @@ class CustomerViewModel(
             .toList()
 
         viewModelScope.launch {
+            val encodedImage = if (imageUri != null) {
+                val res = ImageStorageHelper.encodeImageToDataUri(
+                    context = getApplication(),
+                    sourceUri = imageUri,
+                    maxDimensionPx = 640,
+                    quality = 70
+                )
+                if (res.isFailure) {
+                    showSnackbar(res.exceptionOrNull()?.message ?: "Gagal memproses foto untuk dikirim.")
+                    return@launch
+                }
+                res.getOrThrow()
+            } else {
+                ""
+            }
+
             val now = System.currentTimeMillis()
+            val quotedReplyPreview = replyTo?.let { r ->
+                r.message.ifBlank { if (r.imageUrl.isNotBlank()) "📷 Foto" else "" }.take(120)
+            }.orEmpty()
             val message = ChatMessage(
                 id = "msg-$now-${sender.id.take(8)}",
                 senderId = sender.id,
@@ -2075,13 +2065,14 @@ class CustomerViewModel(
                 senderRole = sender.role,
                 senderPhotoUri = sender.profilePhotoUri,
                 message = cleanText,
+                imageUrl = encodedImage,
                 isQuestion = isQuestion,
                 referencedIdPel = referencedCustomer?.let { it.idPelanggan.ifBlank { it.id } }.orEmpty(),
                 referencedCustomerName = referencedCustomer?.name.orEmpty(),
                 replyToMessageId = replyTo?.id.orEmpty(),
                 replyToSenderName = replyTo?.senderName.orEmpty(),
                 replyToSenderUsername = replyTo?.senderUsername.orEmpty(),
-                replyToText = replyTo?.message?.take(120).orEmpty(),
+                replyToText = quotedReplyPreview,
                 mentionedUsernames = parsedMentions,
                 timestampMs = now
             )
@@ -2218,7 +2209,9 @@ class CustomerViewModel(
                     ToNotificationHelper.showNewChatNotification(
                         context = getApplication(),
                         senderName = latest.senderName,
-                        messageText = latest.message,
+                        messageText = latest.message.ifBlank {
+                            if (latest.imageUrl.isNotBlank()) "📷 Mengirim foto" else "Pesan baru"
+                        },
                         isMentionOrReply = isMentionOrReply
                     )
                 }

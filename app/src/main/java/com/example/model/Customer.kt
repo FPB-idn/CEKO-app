@@ -40,8 +40,6 @@ data class Customer(
     val phone: String = "",
     val email: String = "",
     val category: String = "Normal",
-    val merekKwh: String = "",
-    val nomorKwh: String = "",
     val kategoriDlpd: String = "",
     val subDlpd: String = "",
     val tanggalTerakhirDiperiksa: String = "",

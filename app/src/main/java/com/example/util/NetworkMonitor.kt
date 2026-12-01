@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Monitors real-time network connectivity for CEKO - Cek TO,
+ * Monitors real-time network connectivity for TOPCER v2.0,
  * enforcing that the app remains strictly online and requires an active network connection.
  */
 class NetworkMonitor(context: Context) {

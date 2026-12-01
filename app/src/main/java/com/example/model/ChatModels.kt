@@ -11,6 +11,7 @@ data class ChatMessage(
     val senderRole: UserRole = UserRole.VIEWER,
     val senderPhotoUri: String = "",
     val message: String,
+    val imageUrl: String = "",
     val isQuestion: Boolean = false,
     val referencedIdPel: String = "",
     val referencedCustomerName: String = "",

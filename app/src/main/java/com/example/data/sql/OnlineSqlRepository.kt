@@ -116,7 +116,8 @@ class OnlineSqlRepository {
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_sender_name TEXT DEFAULT '';",
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_sender_username TEXT DEFAULT '';",
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_text TEXT DEFAULT '';",
-                "ALTER TABLE chat_messages ADD COLUMN mentioned_usernames TEXT DEFAULT '';"
+                "ALTER TABLE chat_messages ADD COLUMN mentioned_usernames TEXT DEFAULT '';",
+                "ALTER TABLE chat_messages ADD COLUMN image_url TEXT DEFAULT '';"
             )
             migrations.forEach { alterSql ->
                 runCatching {
@@ -296,7 +297,7 @@ class OnlineSqlRepository {
                             SqlStatement(
                                 sql = """
                                 SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
-                                       telepon, email, merek_kwh, nomor_kwh, kategori_dlpd, sub_dlpd,
+                                       telepon, email, kategori_dlpd, sub_dlpd,
                                        tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
                                        inspection_status, inspection_reason, inspected_by, inspected_at_ms
                                 FROM customers
@@ -313,7 +314,7 @@ class OnlineSqlRepository {
                     val page = rows.mapNotNull { row ->
                         val id = row.stringOrNull(0) ?: return@mapNotNull null
                         val nama = row.stringOrNull(3).orEmpty().ifBlank { "Pelanggan TO" }
-                        val dlpd = row.stringOrNull(13).orEmpty().ifBlank { "Normal" }
+                        val dlpd = row.stringOrNull(11).orEmpty().ifBlank { "Normal" }
                         Customer(
                             id = id,
                             no = row.stringOrNull(1).orEmpty(),
@@ -327,20 +328,18 @@ class OnlineSqlRepository {
                             phone = row.stringOrNull(9).orEmpty(),
                             email = row.stringOrNull(10).orEmpty(),
                             category = dlpd,
-                            merekKwh = row.stringOrNull(11).orEmpty(),
-                            nomorKwh = row.stringOrNull(12).orEmpty(),
                             kategoriDlpd = dlpd,
-                            subDlpd = row.stringOrNull(14).orEmpty(),
-                            tanggalTerakhirDiperiksa = row.stringOrNull(15).orEmpty(),
-                            latitude = row.doubleOrNull(16),
-                            longitude = row.doubleOrNull(17),
-                            mapsUrl = row.stringOrNull(18).orEmpty(),
-                            housePhotoUrl = row.stringOrNull(19).orEmpty(),
-                            notes = row.stringOrNull(20).orEmpty(),
-                            inspectionStatus = row.stringOrNull(21).orEmpty(),
-                            inspectionReason = row.stringOrNull(22).orEmpty(),
-                            inspectedBy = row.stringOrNull(23).orEmpty(),
-                            inspectedAtMs = row.longOrZero(24)
+                            subDlpd = row.stringOrNull(12).orEmpty(),
+                            tanggalTerakhirDiperiksa = row.stringOrNull(13).orEmpty(),
+                            latitude = row.doubleOrNull(14),
+                            longitude = row.doubleOrNull(15),
+                            mapsUrl = row.stringOrNull(16).orEmpty(),
+                            housePhotoUrl = row.stringOrNull(17).orEmpty(),
+                            notes = row.stringOrNull(18).orEmpty(),
+                            inspectionStatus = row.stringOrNull(19).orEmpty(),
+                            inspectionReason = row.stringOrNull(20).orEmpty(),
+                            inspectedBy = row.stringOrNull(21).orEmpty(),
+                            inspectedAtMs = row.longOrZero(22)
                         )
                     }
                     all.addAll(page)
@@ -526,7 +525,7 @@ class OnlineSqlRepository {
                     SqlStatement(
                         sql = """
                             SELECT id, sender_id, sender_name, sender_username, sender_role,
-                                   message, is_question, referenced_id_pel, referenced_customer_name,
+                                   message, image_url, is_question, referenced_id_pel, referenced_customer_name,
                                    reply_to_message_id, reply_to_sender_name, reply_to_sender_username,
                                    reply_to_text, mentioned_usernames, timestamp_ms
                             FROM chat_messages
@@ -547,18 +546,19 @@ class OnlineSqlRepository {
                 val roleStr = row.stringOrNull(4).orEmpty()
                 val senderRole = if (roleStr.equals("ADMIN", ignoreCase = true)) UserRole.ADMIN else UserRole.VIEWER
                 val msg = row.stringOrNull(5).orEmpty()
-                val isQuestion = row.intOrZero(6) != 0
-                val refIdPel = row.stringOrNull(7).orEmpty()
-                val refName = row.stringOrNull(8).orEmpty()
-                val replyId = row.stringOrNull(9).orEmpty()
-                val replySender = row.stringOrNull(10).orEmpty()
-                val replyUsername = row.stringOrNull(11).orEmpty()
-                val replyText = row.stringOrNull(12).orEmpty()
-                val mentionsRaw = row.stringOrNull(13).orEmpty()
+                val imageUrl = row.stringOrNull(6).orEmpty()
+                val isQuestion = row.intOrZero(7) != 0
+                val refIdPel = row.stringOrNull(8).orEmpty()
+                val refName = row.stringOrNull(9).orEmpty()
+                val replyId = row.stringOrNull(10).orEmpty()
+                val replySender = row.stringOrNull(11).orEmpty()
+                val replyUsername = row.stringOrNull(12).orEmpty()
+                val replyText = row.stringOrNull(13).orEmpty()
+                val mentionsRaw = row.stringOrNull(14).orEmpty()
                 val mentions = mentionsRaw.split(",")
                     .map { it.trim() }
                     .filter { it.isNotBlank() }
-                val ts = row.longOrZero(14)
+                val ts = row.longOrZero(15)
                 ChatMessage(
                     id = id,
                     senderId = senderId,
@@ -567,6 +567,7 @@ class OnlineSqlRepository {
                     senderRole = senderRole,
                     senderPhotoUri = "",
                     message = msg,
+                    imageUrl = imageUrl,
                     isQuestion = isQuestion,
                     referencedIdPel = refIdPel,
                     referencedCustomerName = refName,
@@ -749,10 +750,10 @@ class OnlineSqlRepository {
         customers: List<Customer>,
         chatMessages: List<ChatMessage> = emptyList(),
         includeAccounts: Boolean = true,
-        sourceComment: String = "Database Online CEKO"
+        sourceComment: String = "Database Online TOPCER v2.0"
     ) {
         val nowMs = System.currentTimeMillis()
-        writer.appendLine("-- CEKO - Cek TO (ULP CICURUG P2TL) SQL Database Export")
+        writer.appendLine("-- TOPCER v2.0 (ULP CICURUG P2TL) SQL Database Export")
         writer.appendLine("-- Sumber: $sourceComment")
         writer.appendLine()
         if (includeAccounts) {
@@ -802,14 +803,14 @@ class OnlineSqlRepository {
             val latLit = c.latitude?.toString() ?: "NULL"
             val lngLit = c.longitude?.toString() ?: "NULL"
             writer.appendLine(
-                "INSERT INTO customers (id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang, telepon, email, merek_kwh, nomor_kwh, kategori_dlpd, sub_dlpd, tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms, updated_at_ms) " +
+                "INSERT INTO customers (id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang, telepon, email, kategori_dlpd, sub_dlpd, tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms, updated_at_ms) " +
                     "VALUES (${sqlLit(c.id)}, ${sqlLit(c.no)}, ${sqlLit(c.idPelanggan)}, ${sqlLit(c.name)}, " +
                     "${sqlLit(c.address)}, ${sqlLit(c.tarif)}, ${sqlLit(c.daya)}, ${sqlLit(c.gardu)}, ${sqlLit(c.tiang)}, " +
-                    "${sqlLit(c.phone)}, ${sqlLit(c.email)}, ${sqlLit(c.merekKwh)}, ${sqlLit(c.nomorKwh)}, " +
+                    "${sqlLit(c.phone)}, ${sqlLit(c.email)}, " +
                     "${sqlLit(c.effectiveDlpdCategory)}, ${sqlLit(c.subDlpd)}, ${sqlLit(c.tanggalTerakhirDiperiksa)}, " +
                     "$latLit, $lngLit, ${sqlLit(c.mapsUrl)}, ${sqlLit(c.housePhotoUrl)}, ${sqlLit(c.notes)}, " +
                     "${sqlLit(c.inspectionStatus)}, ${sqlLit(c.inspectionReason)}, ${sqlLit(c.inspectedBy)}, ${c.inspectedAtMs}, $nowMs) " +
-                    "ON CONFLICT(id) DO UPDATE SET no_urut=excluded.no_urut, id_pelanggan=excluded.id_pelanggan, nama=excluded.nama, alamat=excluded.alamat, tarif=excluded.tarif, daya=excluded.daya, gardu=excluded.gardu, tiang=excluded.tiang, merek_kwh=excluded.merek_kwh, nomor_kwh=excluded.nomor_kwh, kategori_dlpd=excluded.kategori_dlpd, sub_dlpd=excluded.sub_dlpd, tanggal_terakhir_diperiksa=excluded.tanggal_terakhir_diperiksa, latitude=excluded.latitude, longitude=excluded.longitude, maps_url=excluded.maps_url, foto_lokasi=excluded.foto_lokasi, keterangan=excluded.keterangan, inspection_status=excluded.inspection_status, inspection_reason=excluded.inspection_reason, inspected_by=excluded.inspected_by, inspected_at_ms=excluded.inspected_at_ms, updated_at_ms=excluded.updated_at_ms;"
+                    "ON CONFLICT(id) DO UPDATE SET no_urut=excluded.no_urut, id_pelanggan=excluded.id_pelanggan, nama=excluded.nama, alamat=excluded.alamat, tarif=excluded.tarif, daya=excluded.daya, gardu=excluded.gardu, tiang=excluded.tiang, kategori_dlpd=excluded.kategori_dlpd, sub_dlpd=excluded.sub_dlpd, tanggal_terakhir_diperiksa=excluded.tanggal_terakhir_diperiksa, latitude=excluded.latitude, longitude=excluded.longitude, maps_url=excluded.maps_url, foto_lokasi=excluded.foto_lokasi, keterangan=excluded.keterangan, inspection_status=excluded.inspection_status, inspection_reason=excluded.inspection_reason, inspected_by=excluded.inspected_by, inspected_at_ms=excluded.inspected_at_ms, updated_at_ms=excluded.updated_at_ms;"
             )
             if ((idx + 1) % 5000 == 0) {
                 writer.appendLine("COMMIT;")
@@ -825,8 +826,8 @@ class OnlineSqlRepository {
             chatMessages.forEach { m ->
                 val mentionsCsv = m.mentionedUsernames.joinToString(",")
                 writer.appendLine(
-                    "INSERT INTO chat_messages (id, workspace_id, sender_id, sender_name, sender_username, sender_role, message, is_question, referenced_id_pel, referenced_customer_name, reply_to_message_id, reply_to_sender_name, reply_to_sender_username, reply_to_text, mentioned_usernames, timestamp_ms) " +
-                        "VALUES (${sqlLit(m.id)}, ${sqlLit(workspaceId)}, ${sqlLit(m.senderId)}, ${sqlLit(m.senderName)}, ${sqlLit(m.senderUsername)}, ${sqlLit(m.senderRole.name)}, ${sqlLit(m.message)}, ${if (m.isQuestion) 1 else 0}, ${sqlLit(m.referencedIdPel)}, ${sqlLit(m.referencedCustomerName)}, ${sqlLit(m.replyToMessageId)}, ${sqlLit(m.replyToSenderName)}, ${sqlLit(m.replyToSenderUsername)}, ${sqlLit(m.replyToText)}, ${sqlLit(mentionsCsv)}, ${m.timestampMs}) " +
+                    "INSERT INTO chat_messages (id, workspace_id, sender_id, sender_name, sender_username, sender_role, message, image_url, is_question, referenced_id_pel, referenced_customer_name, reply_to_message_id, reply_to_sender_name, reply_to_sender_username, reply_to_text, mentioned_usernames, timestamp_ms) " +
+                        "VALUES (${sqlLit(m.id)}, ${sqlLit(workspaceId)}, ${sqlLit(m.senderId)}, ${sqlLit(m.senderName)}, ${sqlLit(m.senderUsername)}, ${sqlLit(m.senderRole.name)}, ${sqlLit(m.message)}, ${sqlLit(m.imageUrl)}, ${if (m.isQuestion) 1 else 0}, ${sqlLit(m.referencedIdPel)}, ${sqlLit(m.referencedCustomerName)}, ${sqlLit(m.replyToMessageId)}, ${sqlLit(m.replyToSenderName)}, ${sqlLit(m.replyToSenderUsername)}, ${sqlLit(m.replyToText)}, ${sqlLit(mentionsCsv)}, ${m.timestampMs}) " +
                         "ON CONFLICT(id) DO NOTHING;"
                 )
             }
@@ -850,10 +851,10 @@ class OnlineSqlRepository {
         val sql = """
             INSERT INTO chat_messages (
                 id, workspace_id, sender_id, sender_name, sender_username, sender_role,
-                message, is_question, referenced_id_pel, referenced_customer_name,
+                message, image_url, is_question, referenced_id_pel, referenced_customer_name,
                 reply_to_message_id, reply_to_sender_name, reply_to_sender_username,
                 reply_to_text, mentioned_usernames, timestamp_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
         """.trimIndent()
         return SqlStatement(
@@ -866,6 +867,7 @@ class OnlineSqlRepository {
                 sqlText(m.senderUsername),
                 sqlText(m.senderRole.name),
                 sqlText(m.message),
+                sqlText(m.imageUrl),
                 sqlInt(if (m.isQuestion) 1L else 0L),
                 sqlText(m.referencedIdPel),
                 sqlText(m.referencedCustomerName),
@@ -943,10 +945,10 @@ class OnlineSqlRepository {
         val sql = """
             INSERT INTO customers (
                 id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
-                telepon, email, merek_kwh, nomor_kwh, kategori_dlpd, sub_dlpd,
+                telepon, email, kategori_dlpd, sub_dlpd,
                 tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi,
                 keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 no_urut = excluded.no_urut,
                 id_pelanggan = excluded.id_pelanggan,
@@ -958,8 +960,6 @@ class OnlineSqlRepository {
                 tiang = excluded.tiang,
                 telepon = excluded.telepon,
                 email = excluded.email,
-                merek_kwh = excluded.merek_kwh,
-                nomor_kwh = excluded.nomor_kwh,
                 kategori_dlpd = excluded.kategori_dlpd,
                 sub_dlpd = excluded.sub_dlpd,
                 tanggal_terakhir_diperiksa = excluded.tanggal_terakhir_diperiksa,
@@ -988,8 +988,6 @@ class OnlineSqlRepository {
                 sqlText(customer.tiang),
                 sqlText(customer.phone),
                 sqlText(customer.email),
-                sqlText(customer.merekKwh),
-                sqlText(customer.nomorKwh),
                 sqlText(customer.effectiveDlpdCategory),
                 sqlText(customer.subDlpd),
                 sqlText(customer.tanggalTerakhirDiperiksa),
@@ -1135,7 +1133,7 @@ class OnlineSqlRepository {
     }
 
     companion object {
-        const val SQL_DUMP_FILE_NAME = "ceko_p2tl_database.sql"
+        const val SQL_DUMP_FILE_NAME = "topcer_p2tl_database.sql"
 
         val CREATE_ADMINS_TABLE_SQL = """
             CREATE TABLE IF NOT EXISTS admins (
@@ -1179,8 +1177,6 @@ class OnlineSqlRepository {
                 tiang TEXT DEFAULT '',
                 telepon TEXT DEFAULT '',
                 email TEXT DEFAULT '',
-                merek_kwh TEXT DEFAULT '',
-                nomor_kwh TEXT DEFAULT '',
                 kategori_dlpd TEXT DEFAULT 'Normal',
                 sub_dlpd TEXT DEFAULT '',
                 tanggal_terakhir_diperiksa TEXT DEFAULT '',
@@ -1206,6 +1202,7 @@ class OnlineSqlRepository {
                 sender_username TEXT NOT NULL,
                 sender_role TEXT NOT NULL,
                 message TEXT NOT NULL,
+                image_url TEXT DEFAULT '',
                 is_question INTEGER NOT NULL DEFAULT 0,
                 referenced_id_pel TEXT DEFAULT '',
                 referenced_customer_name TEXT DEFAULT '',

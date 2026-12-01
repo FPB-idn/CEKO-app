@@ -306,7 +306,7 @@ fun DaftarPelangganScreen(
                     OutlinedTextField(
                         value = uiState.searchQuery,
                         onValueChange = onSearchQueryChange,
-                        placeholder = { Text("Cari nama, IDPEL, no KWH, gardu…") },
+                        placeholder = { Text("Cari nama, IDPEL, alamat, gardu…") },
                         leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                         trailingIcon = {
                             if (uiState.searchQuery.isNotEmpty()) {

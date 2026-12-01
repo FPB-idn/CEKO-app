@@ -399,8 +399,6 @@ class GoogleSheetsRepository(
                             put("latitude", customer.latitude?.toString().orEmpty())
                             put("longitude", customer.longitude?.toString().orEmpty())
                             put("foto_lokasi", customer.housePhotoUrl)
-                            put("merekkwh", customer.merekKwh)
-                            put("nomorkwh", customer.nomorKwh)
                             put("kategori_dlpd", customer.effectiveDlpdCategory)
                             put("sub_dlpd", customer.subDlpd)
                             put("tanggal_terakhir_diperiksa", customer.tanggalTerakhirDiperiksa)
@@ -448,8 +446,6 @@ class GoogleSheetsRepository(
                 put("latitude", customer.latitude?.toString().orEmpty())
                 put("longitude", customer.longitude?.toString().orEmpty())
                 put("foto_lokasi", customer.housePhotoUrl)
-                put("merekkwh", customer.merekKwh)
-                put("nomorkwh", customer.nomorKwh)
                 put("kategori_dlpd", customer.effectiveDlpdCategory)
                 put("sub_dlpd", customer.subDlpd)
                 put("tanggal_terakhir_diperiksa", customer.tanggalTerakhirDiperiksa)
@@ -645,11 +641,11 @@ class GoogleSheetsRepository(
 
     companion object {
         const val CSV_TEMPLATE_HEADER =
-            "NO,IDPELANGGAN,Nama,Alamat,Tarif,Daya,Gardu,Tiang,Latitude,Longitude,Foto lokasi,MEREKKWH,NOMORKWH,kategori DLPD,Sub DLPD,Tanggal Terakhir diperiksa,Keterangan tambahan"
+            "NO,IDPELANGGAN,Nama,Alamat,Tarif,Daya,Gardu,Tiang,Latitude,Longitude,Foto lokasi,kategori DLPD,Sub DLPD,Tanggal Terakhir diperiksa,Keterangan tambahan"
 
         const val CSV_TEMPLATE_WITH_EXAMPLE =
-            "NO,IDPELANGGAN,Nama,Alamat,Tarif,Daya,Gardu,Tiang,Latitude,Longitude,Foto lokasi,MEREKKWH,NOMORKWH,kategori DLPD,Sub DLPD,Tanggal Terakhir diperiksa,Keterangan tambahan\n" +
-            "1,531234567890,Budi Santoso,Jl. Merdeka No. 12,R1,1300,GD-014,T-08,-6.208800,106.845600,,Itron,14235678901,Normal,Sesuai,2026-11-29,Kondisi meter baik dan segel utuh"
+            "NO,IDPELANGGAN,Nama,Alamat,Tarif,Daya,Gardu,Tiang,Latitude,Longitude,Foto lokasi,kategori DLPD,Sub DLPD,Tanggal Terakhir diperiksa,Keterangan tambahan\n" +
+            "1,531234567890,Budi Santoso,Jl. Merdeka No. 12,R1,1300,GD-014,T-08,-6.208800,106.845600,,Normal,Sesuai,2026-11-29,Kondisi lokasi baik dan aman"
 
         val APPS_SCRIPT_TEMPLATE = """
 function doGet(e) {
@@ -661,7 +657,7 @@ function doGet(e) {
     return jsonOk(sheetToObjects(userSheet));
   }
   if (type === "chat") {
-    const chatSheet = ss.getSheetByName("Chat_CEKO");
+    const chatSheet = ss.getSheetByName("Chat_TOPCER") || ss.getSheetByName("Chat_CEKO");
     const props = PropertiesService.getScriptProperties();
     return jsonOk({
       messages: chatSheet ? sheetToObjects(chatSheet) : [],
@@ -679,7 +675,7 @@ function ensureCustomerHeaders(sheet) {
   if (sheet.getLastRow() === 0) {
     sheet.appendRow([
       "NO", "IDPELANGGAN", "Nama", "Alamat", "Tarif", "Daya", "Gardu", "Tiang",
-      "Latitude", "Longitude", "Foto lokasi", "MEREKKWH", "NOMORKWH",
+      "Latitude", "Longitude", "Foto lokasi",
       "kategori DLPD", "Sub DLPD", "Tanggal Terakhir diperiksa", "Keterangan tambahan"
     ]);
   }
@@ -755,9 +751,9 @@ function doPost(e) {
     if (props.getProperty("CHAT_DISABLED") === "true" && String(body.senderRole).toUpperCase() !== "ADMIN") {
       return jsonErr("Chat sedang dinonaktifkan sementara oleh Admin.");
     }
-    let chatSheet = ss.getSheetByName("Chat_CEKO");
+    let chatSheet = ss.getSheetByName("Chat_TOPCER") || ss.getSheetByName("Chat_CEKO");
     if (!chatSheet) {
-      chatSheet = ss.insertSheet("Chat_CEKO");
+      chatSheet = ss.insertSheet("Chat_TOPCER");
       chatSheet.appendRow(["id", "senderId", "senderName", "senderUsername", "senderRole", "message", "isQuestion", "referencedIdPel", "referencedCustomerName", "timestampMs"]);
     }
     chatSheet.appendRow([
@@ -793,8 +789,6 @@ function doPost(e) {
         c.latitude || "",
         c.longitude || "",
         c.foto_lokasi || "",
-        c.merekkwh || "",
-        c.nomorkwh || "",
         c.kategori_dlpd || "",
         c.sub_dlpd || "",
         c.tanggal_terakhir_diperiksa || "",
@@ -860,10 +854,10 @@ function jsonErr(msg) {
             "id,fullName,username,passwordHash,role,isActive,profilePhotoUri,createdAtMs"
 
         val ACCOUNT_APPS_SCRIPT_TEMPLATE = """
-// Script Khusus Spreadsheet Database Akun CEKO - Cek TO (Akses Admin Saja)
+// Script Khusus Spreadsheet Database Akun TOPCER v2.0 (Akses Admin Saja)
 function doGet(e) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ensureAccountHeaders(ss.getSheetByName("Akun_CEKO") || ss.getSheets()[0]);
+  const sheet = ensureAccountHeaders(ss.getSheetByName("Akun_TOPCER") || ss.getSheetByName("Akun_CEKO") || ss.getSheets()[0]);
   return jsonOk(sheetToObjects(sheet));
 }
 
@@ -896,7 +890,7 @@ function doPost(e) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const body = JSON.parse(e.postData.contents);
   const action = body.action || "sync_users";
-  let sheet = ss.getSheetByName("Akun_CEKO") || ss.getSheets()[0];
+  let sheet = ss.getSheetByName("Akun_TOPCER") || ss.getSheetByName("Akun_CEKO") || ss.getSheets()[0];
   if (action === "heartbeat") {
     const values = sheet.getDataRange().getValues();
     const headers = values[0].map(h => String(h).trim());
@@ -915,9 +909,9 @@ function doPost(e) {
     return jsonOk({ ok: true });
   }
   if (action !== "sync_users") {
-    return jsonErr("Spreadsheet ini khusus untuk database akun CEKO - Cek TO.");
+    return jsonErr("Spreadsheet ini khusus untuk database akun TOPCER v2.0.");
   }
-  sheet.setName("Akun_CEKO");
+  sheet.setName("Akun_TOPCER");
   sheet.clearContents();
   ensureAccountHeaders(sheet);
   (body.users || []).forEach(u => {

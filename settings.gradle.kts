@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "CEKO - Cek TO"
+rootProject.name = "TOPCER v2.0"
 
 include(":app")

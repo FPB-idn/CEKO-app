@@ -39,10 +39,14 @@ class SqlDatabasePreferencesStore(private val context: Context) {
         val LAST_STATUS = stringPreferencesKey("online_sql_last_status")
     }
 
+    companion object {
+        const val DEFAULT_TURSO_ENDPOINT_URL = "libsql://ceko-cekto-fpb-1.aws-ap-southeast-1.turso.io"
+    }
+
     val sqlConfigFlow: Flow<OnlineSqlConfig> = context.sqlPrefsDataStore.data.map { prefs ->
         val defaultUrl = BuildConfig.ONLINE_SQL_URL.trim().trim('"')
-            .takeUnless { it == "MY_ONLINE_SQL_URL" }
-            .orEmpty()
+            .takeIf { it.isNotBlank() && it != "MY_ONLINE_SQL_URL" }
+            ?: DEFAULT_TURSO_ENDPOINT_URL
         val defaultToken = BuildConfig.ONLINE_SQL_AUTH_TOKEN.trim().trim('"')
             .takeUnless { it == "MY_ONLINE_SQL_AUTH_TOKEN" }
             .orEmpty()

@@ -4,7 +4,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +30,7 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EventAvailable
 import androidx.compose.material.icons.rounded.FolderShared
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MailOutline
 import androidx.compose.material.icons.rounded.People
@@ -105,7 +106,9 @@ import com.example.model.UserRole
 import com.example.ui.CustomerUiState
 import com.example.ui.SyncUiState
 import com.example.ui.components.CategoryBadge
+import com.example.ui.components.PhotoSourcePickerDialog
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.rememberPhotoPickerActions
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.util.LocationAndIntentHelper
 import kotlinx.coroutines.Dispatchers
@@ -220,10 +223,9 @@ fun AdminMenuScreen(
         }
     }
 
-    val ownAvatarPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) onUpdateOwnProfilePhoto(uri)
+    var showOwnAvatarSourceDialog by remember { mutableStateOf(false) }
+    val ownAvatarActions = rememberPhotoPickerActions(cameraPrefix = "admin_avatar") { uri ->
+        onUpdateOwnProfilePhoto(uri)
     }
 
     val exportAccountLauncher = rememberLauncherForActivityResult(
@@ -263,7 +265,7 @@ fun AdminMenuScreen(
     ) { sourceUri ->
         if (sourceUri != null) {
             pendingCsvUriForSql = sourceUri
-            csvCreateSqlLauncher.launch("ceko_gsheet_export.sql")
+            csvCreateSqlLauncher.launch("topcer_gsheet_export.sql")
         }
     }
 
@@ -296,8 +298,6 @@ fun AdminMenuScreen(
                         c.no.lowercase().contains(q) ||
                         c.gardu.lowercase().contains(q) ||
                         c.tiang.lowercase().contains(q) ||
-                        c.nomorKwh.lowercase().contains(q) ||
-                        c.merekKwh.lowercase().contains(q) ||
                         c.effectiveDlpdCategory.lowercase().contains(q) ||
                         c.subDlpd.lowercase().contains(q) ||
                         c.address.lowercase().contains(q)
@@ -348,7 +348,7 @@ fun AdminMenuScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Dasbor Admin • CEKO",
+                            text = "Dasbor Admin • TOPCER v2.0",
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(
@@ -417,11 +417,7 @@ fun AdminMenuScreen(
                                 )
                             }
                             OutlinedButton(
-                                onClick = {
-                                    ownAvatarPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                },
+                                onClick = { showOwnAvatarSourceDialog = true },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
@@ -742,7 +738,7 @@ fun AdminMenuScreen(
                                     value = sqlUrlDraft,
                                     onValueChange = { sqlUrlDraft = it },
                                     label = { Text("URL SQL Online (https://...turso.io atau libsql://...)") },
-                                    placeholder = { Text("https://ceko-p2tl.turso.io") },
+                                    placeholder = { Text("https://topcer-p2tl.turso.io") },
                                     singleLine = true,
                                     trailingIcon = {
                                         IconButton(
@@ -952,7 +948,7 @@ fun AdminMenuScreen(
                             Button(
                                 onClick = {
                                     pendingGsheetUrl = gsheetUrlForSql.trim()
-                                    gsheetExportSqlLauncher.launch("ceko_gsheet_export.sql")
+                                    gsheetExportSqlLauncher.launch("topcer_gsheet_export.sql")
                                 },
                                 enabled = gsheetUrlForSql.isNotBlank() &&
                                     uiState.isNetworkOnline &&
@@ -1210,7 +1206,7 @@ fun AdminMenuScreen(
                             }
 
                             OutlinedButton(
-                                onClick = { exportAccountLauncher.launch("ceko_accounts_database.csv") },
+                                onClick = { exportAccountLauncher.launch("topcer_accounts_database.csv") },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .minimumInteractiveComponentSize()
@@ -1271,6 +1267,15 @@ fun AdminMenuScreen(
                 }
             }
         }
+    }
+
+    if (showOwnAvatarSourceDialog) {
+        PhotoSourcePickerDialog(
+            title = "Ubah Foto Profil Admin",
+            onDismiss = { showOwnAvatarSourceDialog = false },
+            onCamera = ownAvatarActions.captureFromCamera,
+            onGallery = ownAvatarActions.pickFromGallery
+        )
     }
 
     if (showCreateUserDialog) {
@@ -1413,12 +1418,6 @@ private fun CustomerAdminRowCard(
             ) {
                 if (customer.garduTiangSummary.isNotBlank()) {
                     DashboardMetaChip(customer.garduTiangSummary)
-                }
-                if (customer.merekKwh.isNotBlank() || customer.nomorKwh.isNotBlank()) {
-                    val kwh = listOf(customer.merekKwh, customer.nomorKwh)
-                        .filter { it.isNotBlank() }
-                        .joinToString(" • ")
-                    DashboardMetaChip("KWH: $kwh", mono = true)
                 }
                 if (customer.subDlpd.isNotBlank()) {
                     DashboardMetaChip("Sub DLPD: ${customer.subDlpd}")
@@ -1681,10 +1680,8 @@ private fun EditUserDialog(
     var showPassword by remember { mutableStateOf(false) }
     var pickedPhotoUri by remember { mutableStateOf<Uri?>(null) }
 
-    val picker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) pickedPhotoUri = uri
+    val photoActions = rememberPhotoPickerActions(cameraPrefix = "user_${user.id}") { uri ->
+        pickedPhotoUri = uri
     }
 
     AlertDialog(
@@ -1692,25 +1689,38 @@ private fun EditUserDialog(
         title = { Text("Edit User @${user.username}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     UserAvatar(
                         fullName = fullName.ifBlank { user.fullName },
                         profilePhotoUri = pickedPhotoUri?.toString() ?: user.profilePhotoUri,
                         isAdmin = selectedRole == UserRole.ADMIN,
                         size = 48.dp
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
                     OutlinedButton(
-                        onClick = {
-                            picker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
-                        modifier = Modifier.minimumInteractiveComponentSize()
+                        onClick = photoActions.captureFromCamera,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
                     ) {
-                        Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Ubah Foto Profil")
+                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Kamera", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = photoActions.pickFromGallery,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                    ) {
+                        Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Galeri", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     }
                 }
                 OutlinedTextField(
