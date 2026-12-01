@@ -453,6 +453,7 @@ class CustomerViewModel(
         bootstrapJob = viewModelScope.launch {
             transientState.update { it.copy(isAuthLoading = true, authError = null) }
             customerDbFileStore.ensureDatabaseFileExistsSync()
+            accountDbStore.ensureBundledAccountsLoaded()
 
             if (rawCustomersState.value.isEmpty()) {
                 val localSeed = loadLocalCustomersFallback()
@@ -489,6 +490,16 @@ class CustomerViewModel(
                 usersResult.onSuccess { remoteUsers ->
                     if (remoteUsers.isNotEmpty()) {
                         persistUsersLocally(remoteUsers)
+                    } else {
+                        val bundledUsers = accountDbStore.accountsFlow.value
+                        if (bundledUsers.isNotEmpty()) {
+                            sqlRepo.syncAllEntities(
+                                config = sqlCfg,
+                                workspaceId = CustomerUiState.DEFAULT_WORKSPACE_ID,
+                                sqlUsers = buildSqlUserRecords(bundledUsers),
+                                customers = emptyList()
+                            )
+                        }
                     }
                 }.onFailure { err ->
                     // Surface endpoint error only if no local accounts exist yet
@@ -571,13 +582,31 @@ class CustomerViewModel(
 
         if (custRes.isSuccess) {
             val remoteCustomers = custRes.getOrNull().orEmpty()
-            applyLoadedCustomers(remoteCustomers, sourceLabel = "SQL Online", persistLocally = true)
-            val counts = sqlRepo.fetchTableCounts(sqlCfg).getOrNull()
-            val usersCount = counts?.usersCount ?: accountDbStore.accountsFlow.value.size
-            val adminsCount = counts?.adminsCount ?: accountDbStore.accountsFlow.value.count {
-                it.role == UserRole.ADMIN && it.isActive
+            val finalCustomers = if (remoteCustomers.isNotEmpty()) {
+                applyLoadedCustomers(remoteCustomers, sourceLabel = "SQL Online", persistLocally = true)
+                remoteCustomers
+            } else {
+                val builtInSeed = loadLocalCustomersFallback()
+                if (builtInSeed.isNotEmpty()) {
+                    applyLoadedCustomers(builtInSeed, sourceLabel = "Database Bawaan", persistLocally = true)
+                    val bundledUsers = accountDbStore.accountsFlow.value
+                    sqlRepo.syncAllEntities(
+                        config = sqlCfg,
+                        workspaceId = wsId,
+                        sqlUsers = buildSqlUserRecords(bundledUsers),
+                        customers = builtInSeed,
+                        chatMessages = chatStore.messagesFlow.value
+                    )
+                }
+                builtInSeed
             }
-            val customersCount = counts?.customersCount ?: remoteCustomers.size
+            val counts = sqlRepo.fetchTableCounts(sqlCfg).getOrNull()
+            val usersCount = maxOf(counts?.usersCount ?: 0, accountDbStore.accountsFlow.value.size)
+            val adminsCount = maxOf(
+                counts?.adminsCount ?: 0,
+                accountDbStore.accountsFlow.value.count { it.role == UserRole.ADMIN && it.isActive }
+            )
+            val customersCount = maxOf(counts?.customersCount ?: 0, finalCustomers.size)
             sqlPrefsStore.saveSyncStats(
                 adminsCount = adminsCount,
                 usersCount = usersCount,
@@ -590,7 +619,7 @@ class CustomerViewModel(
                     isLoadingLargeDataset = false,
                     datasetLoadProgress = "",
                     datasetLoadFraction = null,
-                    syncState = SyncUiState.Success("Database Turso tersinkron ($customersCount TO, $usersCount akun)")
+                    syncState = SyncUiState.Success("Database tersinkron ($customersCount TO, $usersCount akun)")
                 )
             }
         } else {
@@ -915,7 +944,7 @@ class CustomerViewModel(
                     // Fallback seed from local database file if SQL customers table is still empty
                     val seed = loadLocalCustomersFallback()
                     applyLoadedCustomers(seed, sourceLabel = "Cache Awal", persistLocally = false)
-                    if (user.role == UserRole.ADMIN && seed.isNotEmpty() && sqlCustRes.isSuccess) {
+                    if (seed.isNotEmpty() && sqlCustRes.isSuccess) {
                         val sqlUsers = buildSqlUserRecords(accountDbStore.accountsFlow.value)
                         sqlRepo.syncAllEntities(
                             config = sqlCfg,

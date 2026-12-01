@@ -41,11 +41,51 @@ class AccountDatabaseFileStore(context: Context) {
     val accountConfigFlow: StateFlow<AccountDatabaseConfig> = _accountConfigFlow.asStateFlow()
 
     private fun readAccountsSync(): List<UserAccount> {
-        if (!accountsFile.exists()) return emptyList()
-        return runCatching {
-            val raw = accountsFile.readText(Charsets.UTF_8)
-            if (raw.isBlank()) emptyList() else json.decodeFromString<List<UserAccount>>(raw)
-        }.getOrDefault(emptyList())
+        val local = if (accountsFile.exists()) {
+            runCatching {
+                val raw = accountsFile.readText(Charsets.UTF_8)
+                if (raw.isBlank()) emptyList() else json.decodeFromString<List<UserAccount>>(raw)
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        if (local.isNotEmpty()) return local
+
+        val bundled = loadBundledAssetAccounts()
+        if (bundled.isNotEmpty()) {
+            runCatching { writeTextAtomic(accountsFile, json.encodeToString(bundled)) }
+            return bundled
+        }
+        return emptyList()
+    }
+
+    private fun loadBundledAssetAccounts(): List<UserAccount> {
+        val assetNames = listOf(
+            ACCOUNT_DB_FILE_NAME,
+            "ceko_accounts_database.csv",
+            "topcer_accounts_database.csv"
+        )
+        for (name in assetNames) {
+            val parsed = runCatching {
+                val text = appContext.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseAccountsFileContent(text)
+            }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
+    suspend fun ensureBundledAccountsLoaded(): List<UserAccount> = mutex.withLock {
+        val current = _accountsFlow.value
+        if (current.isNotEmpty()) return current
+        val bundled = withContext(Dispatchers.IO) { loadBundledAssetAccounts() }
+        if (bundled.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                writeTextAtomic(accountsFile, json.encodeToString(bundled))
+            }
+            _accountsFlow.value = bundled
+        }
+        bundled
     }
 
     private fun readConfigSync(): AccountDatabaseConfig {
