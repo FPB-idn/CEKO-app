@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedWriter
@@ -204,6 +205,10 @@ class CustomerViewModel(
     private var hasInitializedChatBaseline = false
     private var observedChatMessageIds: Set<String> = emptySet()
     private var observedAdminNotifIds: Set<String> = emptySet()
+    private var bootstrapJob: Job? = null
+    private var preLoginSyncJob: Job? = null
+    @Volatile
+    private var hasSyncedSqlOnStartup = false
 
     private val debouncedFiltersFlow: Flow<FilterCriteria> = combine(
         filterCriteria.map { it.searchQuery }.debounce(200L).distinctUntilChanged(),
@@ -415,8 +420,19 @@ class CustomerViewModel(
 
     init {
         ToNotificationHelper.ensureChannel(application.applicationContext)
-        bootstrapAuthAndData()
         startOnlineSyncLoop()
+        var hadInitialLaunch = false
+        viewModelScope.launch {
+            networkMonitor.isOnline
+                .collect { online ->
+                    if (!hadInitialLaunch || (online && !hasSyncedSqlOnStartup)) {
+                        hadInitialLaunch = true
+                        if (bootstrapJob?.isActive != true) {
+                            bootstrapAuthAndData()
+                        }
+                    }
+                }
+        }
     }
 
     override fun onCleared() {
@@ -426,16 +442,24 @@ class CustomerViewModel(
 
     fun recheckNetworkConnection(): Boolean {
         val online = networkMonitor.checkConnectivityNow()
-        if (online && !transientState.value.isAuthLoading) {
+        if (online && bootstrapJob?.isActive != true && preLoginSyncJob?.isActive != true) {
             bootstrapAuthAndData()
         }
         return online
     }
 
     fun bootstrapAuthAndData() {
-        viewModelScope.launch {
+        if (bootstrapJob?.isActive == true) return
+        bootstrapJob = viewModelScope.launch {
             transientState.update { it.copy(isAuthLoading = true, authError = null) }
             customerDbFileStore.ensureDatabaseFileExistsSync()
+
+            if (rawCustomersState.value.isEmpty()) {
+                val localSeed = loadLocalCustomersFallback()
+                if (localSeed.isNotEmpty()) {
+                    rawCustomersState.value = localSeed
+                }
+            }
 
             // Migrate legacy auth DataStore accounts into AccountDatabaseFileStore if present
             val legacyUsers = authStore.usersFlow.first()
@@ -444,21 +468,27 @@ class CustomerViewModel(
             }
 
             val online = networkMonitor.checkConnectivityNow()
-            val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+            var sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
 
             if (online && sqlCfg.isConfigured) {
-                sqlRepo.fetchUsersFromSql(sqlCfg).onSuccess { remoteUsers ->
+                var usersResult = sqlRepo.fetchUsersFromSql(sqlCfg)
+                if (usersResult.isFailure) {
+                    val buildDefaults = sqlPrefsStore.buildDefaultConfig()
+                    val errMsg = usersResult.exceptionOrNull()?.message.orEmpty()
+                    val isAuthReject = errMsg.contains("401") || errMsg.contains("403") ||
+                        errMsg.contains("Unauthorized", ignoreCase = true)
+                    if (isAuthReject && buildDefaults.isConfigured &&
+                        (buildDefaults.endpointUrl != sqlCfg.endpointUrl || buildDefaults.authToken != sqlCfg.authToken)
+                    ) {
+                        sqlPrefsStore.saveCredentials(buildDefaults.endpointUrl, buildDefaults.authToken)
+                        sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+                        usersResult = sqlRepo.fetchUsersFromSql(sqlCfg)
+                    }
+                }
+
+                usersResult.onSuccess { remoteUsers ->
                     if (remoteUsers.isNotEmpty()) {
                         persistUsersLocally(remoteUsers)
-                    }
-                    val counts = sqlRepo.fetchTableCounts(sqlCfg).getOrNull()
-                    if (counts != null) {
-                        sqlPrefsStore.saveSyncStats(
-                            adminsCount = counts.adminsCount,
-                            usersCount = counts.usersCount,
-                            customersCount = counts.customersCount,
-                            statusMessage = "Terhubung otomatis ke Turso SQL (${counts.usersCount} user, ${counts.customersCount} TO)"
-                        )
                     }
                 }.onFailure { err ->
                     // Surface endpoint error only if no local accounts exist yet
@@ -497,6 +527,81 @@ class CustomerViewModel(
                         loggedInUserId = null
                     )
                 }
+                // Automatically sync the entire Turso SQL database on first install without requiring login first
+                if (online && sqlCfg.isConfigured && !hasSyncedSqlOnStartup && preLoginSyncJob?.isActive != true) {
+                    preLoginSyncJob = viewModelScope.launch {
+                        syncFullDatabasePreLogin(sqlCfg)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun syncFullDatabasePreLogin(sqlCfg: OnlineSqlConfig) {
+        val wsId = CustomerUiState.DEFAULT_WORKSPACE_ID
+        transientState.update {
+            it.copy(
+                syncState = SyncUiState.Loading,
+                isLoadingLargeDataset = true,
+                datasetLoadProgress = "Menyinkronkan database Turso otomatis…",
+                datasetLoadFraction = null
+            )
+        }
+
+        val custRes = sqlRepo.fetchCustomersFromSql(
+            config = sqlCfg,
+            pageSize = 2_000,
+            maxTotal = 100_000,
+            onPageLoaded = { loaded ->
+                transientState.update {
+                    it.copy(
+                        isLoadingLargeDataset = true,
+                        datasetLoadProgress = "Menyinkronkan $loaded data TO dari Turso…"
+                    )
+                }
+            }
+        )
+
+        sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId).onSuccess { remoteMsgs ->
+            chatStore.saveMessages(remoteMsgs)
+        }
+        sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId).onSuccess { remoteChatCfg ->
+            chatStore.saveChatConfig(remoteChatCfg)
+        }
+
+        if (custRes.isSuccess) {
+            val remoteCustomers = custRes.getOrNull().orEmpty()
+            applyLoadedCustomers(remoteCustomers, sourceLabel = "SQL Online", persistLocally = true)
+            val counts = sqlRepo.fetchTableCounts(sqlCfg).getOrNull()
+            val usersCount = counts?.usersCount ?: accountDbStore.accountsFlow.value.size
+            val adminsCount = counts?.adminsCount ?: accountDbStore.accountsFlow.value.count {
+                it.role == UserRole.ADMIN && it.isActive
+            }
+            val customersCount = counts?.customersCount ?: remoteCustomers.size
+            sqlPrefsStore.saveSyncStats(
+                adminsCount = adminsCount,
+                usersCount = usersCount,
+                customersCount = customersCount,
+                statusMessage = "Tersinkron otomatis ($customersCount TO, $usersCount akun)"
+            )
+            hasSyncedSqlOnStartup = true
+            transientState.update {
+                it.copy(
+                    isLoadingLargeDataset = false,
+                    datasetLoadProgress = "",
+                    datasetLoadFraction = null,
+                    syncState = SyncUiState.Success("Database Turso tersinkron ($customersCount TO, $usersCount akun)")
+                )
+            }
+        } else {
+            val errMsg = custRes.exceptionOrNull()?.localizedMessage ?: "Gagal menyinkronkan database Turso."
+            transientState.update {
+                it.copy(
+                    isLoadingLargeDataset = false,
+                    datasetLoadProgress = "",
+                    datasetLoadFraction = null,
+                    syncState = SyncUiState.Error(errMsg)
+                )
             }
         }
     }
@@ -723,23 +828,29 @@ class CustomerViewModel(
 
     private fun loadOnlineDataAfterAuth(user: UserAccount) {
         viewModelScope.launch {
+            val needFullSpinner = !hasSyncedSqlOnStartup || rawCustomersState.value.isEmpty()
             transientState.update {
                 it.copy(
-                    isInitialCustomersLoading = true,
-                    syncState = SyncUiState.Loading
+                    isInitialCustomersLoading = needFullSpinner,
+                    syncState = if (needFullSpinner) SyncUiState.Loading else it.syncState
                 )
             }
             if (LocationAndIntentHelper.hasLocationPermission(getApplication())) {
                 refreshUserLocation()
             }
 
+            preLoginSyncJob?.join()
+
             val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
             val wsId = CustomerUiState.DEFAULT_WORKSPACE_ID
 
             if (sqlCfg.isConfigured && networkMonitor.checkConnectivityNow()) {
-                // 1. Load Chat Messages & Chat Settings from Online SQL
-                sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId).onSuccess { remoteMsgs ->
-                    processSyncedChatMessages(remoteMsgs, currentUser = user, isInitialLoad = !hasInitializedChatBaseline)
+                // 1. Load Chat Messages & Chat Settings from Online SQL (or initialize baseline from pre-synced store)
+                val chatRes = sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId)
+                if (chatRes.isSuccess) {
+                    processSyncedChatMessages(chatRes.getOrThrow(), currentUser = user, isInitialLoad = !hasInitializedChatBaseline)
+                } else if (!hasInitializedChatBaseline && chatStore.messagesFlow.value.isNotEmpty()) {
+                    processSyncedChatMessages(chatStore.messagesFlow.value, currentUser = user, isInitialLoad = true)
                 }
                 sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId).onSuccess { remoteChatCfg ->
                     chatStore.saveChatConfig(remoteChatCfg)
@@ -748,7 +859,24 @@ class CustomerViewModel(
                     syncAdminInspectionNotifications(sqlCfg, isInitialLoad = observedAdminNotifIds.isEmpty())
                 }
 
-                // 2. Load Customers (paged up to 100k) from Online SQL
+                // 2. Skip redundant full customer fetch if pre-login sync already downloaded matching count
+                val remoteCount = if (hasSyncedSqlOnStartup && rawCustomersState.value.isNotEmpty()) {
+                    sqlRepo.fetchCustomerCountFromSql(sqlCfg).getOrNull()
+                } else null
+
+                if (remoteCount != null && remoteCount == rawCustomersState.value.size) {
+                    transientState.update {
+                        it.copy(
+                            isInitialCustomersLoading = false,
+                            isLoadingLargeDataset = false,
+                            datasetLoadProgress = "",
+                            datasetLoadFraction = null,
+                            syncState = SyncUiState.Success("SQL Online tersinkron (${rawCustomersState.value.size} TO)")
+                        )
+                    }
+                    return@launch
+                }
+
                 val sqlCustRes = sqlRepo.fetchCustomersFromSql(
                     config = sqlCfg,
                     pageSize = 2_000,
@@ -765,7 +893,7 @@ class CustomerViewModel(
                 )
                 val loadedCustomers = sqlCustRes.getOrNull().orEmpty()
                 if (loadedCustomers.isNotEmpty()) {
-                    applyLoadedCustomers(loadedCustomers, sourceLabel = "SQL Online")
+                    applyLoadedCustomers(loadedCustomers, sourceLabel = "SQL Online", persistLocally = true)
                     val counts = sqlRepo.fetchTableCounts(sqlCfg).getOrNull()
                     sqlPrefsStore.saveSyncStats(
                         adminsCount = counts?.adminsCount ?: uiState.value.totalAdminsCount,
@@ -773,6 +901,7 @@ class CustomerViewModel(
                         customersCount = loadedCustomers.size,
                         statusMessage = "Tersinkron SQL (${loadedCustomers.size} TO)"
                     )
+                    hasSyncedSqlOnStartup = true
                     transientState.update {
                         it.copy(
                             isInitialCustomersLoading = false,
@@ -785,7 +914,7 @@ class CustomerViewModel(
                 } else {
                     // Fallback seed from local database file if SQL customers table is still empty
                     val seed = loadLocalCustomersFallback()
-                    applyLoadedCustomers(seed, sourceLabel = "Cache Awal")
+                    applyLoadedCustomers(seed, sourceLabel = "Cache Awal", persistLocally = false)
                     if (user.role == UserRole.ADMIN && seed.isNotEmpty() && sqlCustRes.isSuccess) {
                         val sqlUsers = buildSqlUserRecords(accountDbStore.accountsFlow.value)
                         sqlRepo.syncAllEntities(
@@ -802,6 +931,9 @@ class CustomerViewModel(
                                 statusMessage = "Database awal tersinkron (${counts.customersCount} TO)"
                             )
                         }
+                    }
+                    if (sqlCustRes.isSuccess) {
+                        hasSyncedSqlOnStartup = true
                     }
                     transientState.update {
                         it.copy(
@@ -821,7 +953,7 @@ class CustomerViewModel(
                 }
             } else {
                 val localCustomers = loadLocalCustomersFallback()
-                applyLoadedCustomers(localCustomers, sourceLabel = "Database Lokal")
+                applyLoadedCustomers(localCustomers, sourceLabel = "Database Lokal", persistLocally = false)
                 transientState.update {
                     it.copy(
                         isInitialCustomersLoading = false,
@@ -838,8 +970,32 @@ class CustomerViewModel(
         return if (cached.isNotEmpty()) cached else customerDbFileStore.readCustomersFromFile()
     }
 
-    private suspend fun applyLoadedCustomers(customers: List<Customer>, sourceLabel: String) {
+    private suspend fun applyLoadedCustomers(
+        customers: List<Customer>,
+        sourceLabel: String,
+        persistLocally: Boolean = true
+    ) {
         rawCustomersState.value = customers
+        if (persistLocally) {
+            withContext(Dispatchers.IO) {
+                customerDbFileStore.saveCustomersToFile(customers)
+                val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+                val snapshotConfig = SheetConfig(
+                    rawInput = sqlCfg.endpointUrl,
+                    mode = ConnectionMode.APPS_SCRIPT,
+                    appsScriptUrl = sqlCfg.endpointUrl,
+                    databaseSheetUrl = sqlCfg.endpointUrl,
+                    isFixedDatabaseLocked = true,
+                    lastSyncEpochMs = System.currentTimeMillis(),
+                    diagnostics = SheetDiagnostics(
+                        detectedHeaders = CsvParser.CANONICAL_HEADERS,
+                        totalRows = customers.size,
+                        mappedLocationsCount = customers.count { it.hasValidCoordinates }
+                    )
+                )
+                sheetStore.saveSyncSnapshot(snapshotConfig, customers)
+            }
+        }
         withContext(Dispatchers.Default) {
             val incomingKeys = customers.map {
                 it.idPelanggan.ifBlank { it.id }.trim().lowercase()

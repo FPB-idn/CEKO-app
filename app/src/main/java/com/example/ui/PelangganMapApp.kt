@@ -140,6 +140,10 @@ fun PelangganMapApp(
             hasAnyAdmin = uiState.hasAnyAdmin,
             authError = uiState.authError,
             sqlConfig = uiState.sqlConfig,
+            syncState = uiState.syncState,
+            syncedCustomersCount = uiState.allCustomers.size,
+            syncedUsersCount = uiState.users.size,
+            syncProgressMessage = uiState.datasetLoadProgress,
             onRetryConnectivity = { viewModel.recheckNetworkConnection() },
             onLogin = viewModel::loginWithUsernameAndPassword,
             onBootstrapFirstAdmin = viewModel::bootstrapFirstAdmin

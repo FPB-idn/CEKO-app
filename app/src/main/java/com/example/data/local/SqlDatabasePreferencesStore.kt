@@ -43,16 +43,24 @@ class SqlDatabasePreferencesStore(private val context: Context) {
         const val DEFAULT_TURSO_ENDPOINT_URL = "libsql://ceko-cekto-fpb-1.aws-ap-southeast-1.turso.io"
     }
 
-    val sqlConfigFlow: Flow<OnlineSqlConfig> = context.sqlPrefsDataStore.data.map { prefs ->
+    fun buildDefaultConfig(): OnlineSqlConfig {
         val defaultUrl = BuildConfig.ONLINE_SQL_URL.trim().trim('"')
             .takeIf { it.isNotBlank() && it != "MY_ONLINE_SQL_URL" }
             ?: DEFAULT_TURSO_ENDPOINT_URL
         val defaultToken = BuildConfig.ONLINE_SQL_AUTH_TOKEN.trim().trim('"')
             .takeUnless { it == "MY_ONLINE_SQL_AUTH_TOKEN" }
             .orEmpty()
+        return OnlineSqlConfig(
+            endpointUrl = defaultUrl,
+            authToken = defaultToken
+        )
+    }
+
+    val sqlConfigFlow: Flow<OnlineSqlConfig> = context.sqlPrefsDataStore.data.map { prefs ->
+        val defaults = buildDefaultConfig()
         OnlineSqlConfig(
-            endpointUrl = prefs[Keys.ENDPOINT_URL]?.takeIf { it.isNotBlank() } ?: defaultUrl,
-            authToken = prefs[Keys.AUTH_TOKEN]?.takeIf { it.isNotBlank() } ?: defaultToken,
+            endpointUrl = prefs[Keys.ENDPOINT_URL]?.takeIf { it.isNotBlank() } ?: defaults.endpointUrl,
+            authToken = prefs[Keys.AUTH_TOKEN]?.takeIf { it.isNotBlank() } ?: defaults.authToken,
             lastSyncEpochMs = prefs[Keys.LAST_SYNC_MS] ?: 0L,
             sqlAdminsCount = prefs[Keys.ADMINS_COUNT] ?: 0,
             sqlUsersCount = prefs[Keys.USERS_COUNT] ?: 0,

@@ -72,6 +72,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.OnlineSqlConfig
+import com.example.ui.SyncUiState
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
 @Composable
@@ -82,6 +83,10 @@ fun LoginScreen(
     hasAnyAdmin: Boolean,
     authError: String?,
     sqlConfig: OnlineSqlConfig,
+    syncState: SyncUiState,
+    syncedCustomersCount: Int,
+    syncedUsersCount: Int,
+    syncProgressMessage: String,
     onRetryConnectivity: () -> Unit,
     onLogin: (username: String, password: String, rememberMe: Boolean) -> Unit,
     onBootstrapFirstAdmin: (fullName: String, username: String, password: String) -> Unit,
@@ -188,9 +193,16 @@ fun LoginScreen(
                                 text = if (hasAnyAdmin) "Masuk Akun TOPCER" else "Aktivasi Admin Pertama",
                                 style = MaterialTheme.typography.titleLarge
                             )
+                            val displayToCount = maxOf(syncedCustomersCount, sqlConfig.sqlCustomersCount)
+                            val displayUserCount = maxOf(syncedUsersCount, sqlConfig.sqlUsersCount)
                             Text(
                                 text = when {
                                     !isOnline -> "Membutuhkan koneksi jaringan aktif"
+                                    syncState is SyncUiState.Loading -> syncProgressMessage.ifBlank {
+                                        "Menyinkronkan database otomatis…"
+                                    }
+                                    sqlConfig.isConfigured && (syncState is SyncUiState.Success || sqlConfig.lastSyncEpochMs > 0L || displayToCount > 0) ->
+                                        "Database tersinkron • $displayToCount TO • $displayUserCount Akun"
                                     sqlConfig.isConfigured -> "Terhubung otomatis ke Database SQL Online"
                                     else -> "Jaringan aktif • Token database SQL belum terpasang"
                                 },
@@ -210,6 +222,58 @@ fun LoginScreen(
                             .height(130.dp)
                             .clip(MaterialTheme.shapes.medium)
                     )
+
+                    if (isOnline && syncState is SyncUiState.Loading && isAuthInitialized) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = syncProgressMessage.ifBlank {
+                                        "Menyinkronkan database TO & akun secara otomatis…"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    } else if (isOnline && syncState is SyncUiState.Error) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = syncState.message,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = onRetryConnectivity,
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Sinkron Ulang")
+                                }
+                            }
+                        }
+                    }
 
                     if (!isOnline) {
                         Surface(
