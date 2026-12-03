@@ -60,6 +60,21 @@ data class SqlSyncCounts(
     val customersCount: Int
 )
 
+data class SqlCustomerMeta(
+    val totalCount: Int,
+    val maxUpdatedAtMs: Long
+)
+
+data class SqlCustomersFetchResult(
+    val customers: List<Customer>,
+    val maxUpdatedAtMs: Long
+)
+
+data class PresenceAndMetaSyncResult(
+    val users: List<UserAccount>,
+    val customerMeta: SqlCustomerMeta
+)
+
 data class ChatDeltaSyncResult(
     val remoteTotalCount: Int,
     val newMessages: List<ChatMessage>,
@@ -327,125 +342,210 @@ class OnlineSqlRepository {
             }
         }
 
+    suspend fun fetchCustomerMetaFromSql(config: OnlineSqlConfig): Result<SqlCustomerMeta> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureSchema(config).getOrThrow()
+                val results = executePipeline(
+                    config,
+                    listOf(SqlStatement("SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0) FROM customers"))
+                )
+                val row = results.firstOrNull()?.rows?.firstOrNull()
+                SqlCustomerMeta(
+                    totalCount = row?.intOrZero(0) ?: 0,
+                    maxUpdatedAtMs = row?.longOrZero(1) ?: 0L
+                )
+            }
+        }
+
     suspend fun fetchCustomersFromSql(
         config: OnlineSqlConfig,
-        pageSize: Int = 5_000,
+        pageSize: Int = 2_000,
         maxTotal: Int = 100_000,
         knownTotalCount: Int? = null,
         onPageLoaded: suspend (loadedSoFar: Int) -> Unit = {}
     ): Result<List<Customer>> =
+        fetchCustomersWithMetaFromSql(
+            config = config,
+            pageSize = pageSize,
+            maxTotal = maxTotal,
+            knownTotalCount = knownTotalCount,
+            onPageLoaded = onPageLoaded
+        ).map { it.customers }
+
+    /**
+     * Streams all customers using primary-key keyset pagination (`WHERE id > ? ORDER BY id ASC LIMIT ?`),
+     * avoiding O(N) SQLite OFFSET scans and keeping HTTP JSON payloads compact so 40k+ rows load smoothly.
+     */
+    suspend fun fetchCustomersWithMetaFromSql(
+        config: OnlineSqlConfig,
+        pageSize: Int = 2_000,
+        maxTotal: Int = 100_000,
+        knownTotalCount: Int? = null,
+        onPageLoaded: suspend (loadedSoFar: Int) -> Unit = {}
+    ): Result<SqlCustomersFetchResult> =
         withContext(Dispatchers.IO) {
             runCatching {
                 ensureSchema(config).getOrThrow()
-                val totalTarget = (knownTotalCount ?: fetchCustomerCountFromSql(config).getOrNull() ?: 0)
-                    .coerceAtMost(maxTotal)
+                val expectedCap = knownTotalCount?.coerceIn(16, maxTotal) ?: 2_048
+                val all = ArrayList<Customer>(expectedCap)
+                var lastId: String? = null
+                var maxUpdatedAtMs = 0L
 
-                if (totalTarget > pageSize) {
-                    val offsets = (0 until totalTarget step pageSize).toList()
-                    val all = ArrayList<Customer>(totalTarget)
-                    val loadedCounter = AtomicInteger(0)
-                    offsets.chunked(3).forEach { waveOffsets ->
-                        val pages = coroutineScope {
-                            waveOffsets.map { offset ->
-                                async(Dispatchers.IO) {
-                                    fetchCustomersPage(config, pageSize, offset).also { p ->
-                                        val soFar = loadedCounter.addAndGet(p.size)
-                                        onPageLoaded(soFar)
-                                    }
-                                }
-                            }.awaitAll()
-                        }
-                        pages.forEach { all.addAll(it) }
-                    }
-                    return@runCatching all
-                }
-
-                val all = ArrayList<Customer>()
-                var offset = 0
                 while (all.size < maxTotal) {
-                    val page = fetchCustomersPage(config, pageSize, offset)
-                    if (page.isEmpty()) break
-                    all.addAll(page)
+                    val remaining = (maxTotal - all.size).coerceAtMost(pageSize)
+                    val page = fetchCustomersPageAfterId(config, remaining, lastId)
+                    if (page.customers.isEmpty()) break
+                    all.addAll(page.customers)
+                    if (page.maxUpdatedAtMs > maxUpdatedAtMs) {
+                        maxUpdatedAtMs = page.maxUpdatedAtMs
+                    }
                     onPageLoaded(all.size)
-                    if (page.size < pageSize) break
-                    offset += pageSize
+                    if (page.customers.size < remaining) break
+                    val nextCursorId = page.customers.last().id
+                    if (nextCursorId == lastId) break
+                    lastId = nextCursorId
                 }
-                all
+
+                SqlCustomersFetchResult(
+                    customers = all,
+                    maxUpdatedAtMs = maxUpdatedAtMs
+                )
             }
         }
 
-    private fun fetchCustomersPage(
+    private fun fetchCustomersPageAfterId(
         config: OnlineSqlConfig,
         pageSize: Int,
-        offset: Int
-    ): List<Customer> {
-        val results = executePipeline(
-            config,
-            listOf(
-                SqlStatement(
-                    sql = """
-                    SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
-                           telepon, email, kategori_dlpd, sub_dlpd,
-                           tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
-                           inspection_status, inspection_reason, inspected_by, inspected_at_ms,
-                           inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
-                           inspection_photo_lng, gps_corrected
-                    FROM customers
-                    ORDER BY id ASC
-                    LIMIT ? OFFSET ?
-                    """.trimIndent(),
-                    args = listOf(sqlInt(pageSize.toLong()), sqlInt(offset.toLong()))
-                )
+        afterId: String?
+    ): SqlCustomersFetchResult {
+        val stmt = if (afterId == null) {
+            SqlStatement(
+                sql = """
+                SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
+                       telepon, email, kategori_dlpd, sub_dlpd,
+                       tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
+                       inspection_status, inspection_reason, inspected_by, inspected_at_ms,
+                       inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
+                       inspection_photo_lng, gps_corrected, updated_at_ms
+                FROM customers
+                ORDER BY id ASC
+                LIMIT ?
+                """.trimIndent(),
+                args = listOf(sqlInt(pageSize.toLong()))
             )
-        )
+        } else {
+            SqlStatement(
+                sql = """
+                SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
+                       telepon, email, kategori_dlpd, sub_dlpd,
+                       tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
+                       inspection_status, inspection_reason, inspected_by, inspected_at_ms,
+                       inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
+                       inspection_photo_lng, gps_corrected, updated_at_ms
+                FROM customers
+                WHERE id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """.trimIndent(),
+                args = listOf(sqlText(afterId), sqlInt(pageSize.toLong()))
+            )
+        }
+        val results = executePipeline(config, listOf(stmt))
         val rows = results.firstOrNull()?.rows ?: emptyList()
-        return rows.mapNotNull { mapCustomerRow(it) }
+        var maxUpdated = 0L
+        val parsed = ArrayList<Customer>(rows.size)
+        for (row in rows) {
+            val c = mapCustomerRow(row) ?: continue
+            parsed.add(c)
+            val rowUpdated = row.longOrZero(28)
+            if (rowUpdated > maxUpdated) maxUpdated = rowUpdated
+        }
+        return SqlCustomersFetchResult(parsed, maxUpdated)
     }
 
     suspend fun fetchModifiedCustomersFromSql(
         config: OnlineSqlConfig,
         sinceUpdatedMs: Long = 0L
-    ): Result<List<Customer>> = withContext(Dispatchers.IO) {
+    ): Result<List<Customer>> =
+        fetchModifiedCustomersWithMetaFromSql(config, sinceUpdatedMs).map { it.customers }
+
+    suspend fun fetchModifiedCustomersWithMetaFromSql(
+        config: OnlineSqlConfig,
+        sinceUpdatedMs: Long = 0L
+    ): Result<SqlCustomersFetchResult> = withContext(Dispatchers.IO) {
         runCatching {
             ensureSchema(config).getOrThrow()
-            val stmt = if (sinceUpdatedMs > 0L) {
-                SqlStatement(
-                    sql = """
-                    SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
-                           telepon, email, kategori_dlpd, sub_dlpd,
-                           tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
-                           inspection_status, inspection_reason, inspected_by, inspected_at_ms,
-                           inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
-                           inspection_photo_lng, gps_corrected
-                    FROM customers
-                    WHERE updated_at_ms > ?
-                    ORDER BY updated_at_ms DESC
-                    LIMIT 5000
-                    """.trimIndent(),
-                    args = listOf(sqlInt(sinceUpdatedMs))
-                )
-            } else {
-                SqlStatement(
-                    sql = """
-                    SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
-                           telepon, email, kategori_dlpd, sub_dlpd,
-                           tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
-                           inspection_status, inspection_reason, inspected_by, inspected_at_ms,
-                           inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
-                           inspection_photo_lng, gps_corrected
-                    FROM customers
-                    WHERE inspection_status != ''
-                       OR gps_corrected != 0
-                       OR inspection_photo_url != ''
-                       OR inspected_at_ms > 0
-                    ORDER BY inspected_at_ms DESC
-                    LIMIT 5000
-                    """.trimIndent()
-                )
+            if (sinceUpdatedMs > 0L) {
+                val all = ArrayList<Customer>()
+                var cursorTs = sinceUpdatedMs
+                var maxUpdated = sinceUpdatedMs
+                val seenIds = HashSet<String>()
+                while (all.size < 50_000) {
+                    val stmt = SqlStatement(
+                        sql = """
+                        SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
+                               telepon, email, kategori_dlpd, sub_dlpd,
+                               tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
+                               inspection_status, inspection_reason, inspected_by, inspected_at_ms,
+                               inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
+                               inspection_photo_lng, gps_corrected, updated_at_ms
+                        FROM customers
+                        WHERE updated_at_ms > ?
+                        ORDER BY updated_at_ms ASC, id ASC
+                        LIMIT 2000
+                        """.trimIndent(),
+                        args = listOf(sqlInt(cursorTs))
+                    )
+                    val results = executePipeline(config, listOf(stmt))
+                    val rows = results.firstOrNull()?.rows ?: emptyList()
+                    if (rows.isEmpty()) break
+                    var batchMaxTs = cursorTs
+                    var addedInBatch = 0
+                    for (row in rows) {
+                        val c = mapCustomerRow(row) ?: continue
+                        val rowTs = row.longOrZero(28)
+                        if (rowTs > batchMaxTs) batchMaxTs = rowTs
+                        if (seenIds.add(c.id)) {
+                            all.add(c)
+                            addedInBatch++
+                        }
+                    }
+                    if (batchMaxTs > maxUpdated) maxUpdated = batchMaxTs
+                    if (rows.size < 2000 || batchMaxTs <= cursorTs || addedInBatch == 0) break
+                    cursorTs = batchMaxTs
+                }
+                return@runCatching SqlCustomersFetchResult(all, maxUpdated)
             }
+
+            val stmt = SqlStatement(
+                sql = """
+                SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
+                       telepon, email, kategori_dlpd, sub_dlpd,
+                       tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
+                       inspection_status, inspection_reason, inspected_by, inspected_at_ms,
+                       inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
+                       inspection_photo_lng, gps_corrected, updated_at_ms
+                FROM customers
+                WHERE inspection_status != ''
+                   OR gps_corrected != 0
+                   OR inspection_photo_url != ''
+                   OR inspected_at_ms > 0
+                ORDER BY inspected_at_ms DESC
+                LIMIT 5000
+                """.trimIndent()
+            )
             val results = executePipeline(config, listOf(stmt))
             val rows = results.firstOrNull()?.rows ?: emptyList()
-            rows.mapNotNull { mapCustomerRow(it) }
+            var maxUpdated = 0L
+            val parsed = ArrayList<Customer>(rows.size)
+            for (row in rows) {
+                val c = mapCustomerRow(row) ?: continue
+                parsed.add(c)
+                val rowTs = row.longOrZero(28)
+                if (rowTs > maxUpdated) maxUpdated = rowTs
+            }
+            SqlCustomersFetchResult(parsed, maxUpdated)
         }
     }
 
@@ -530,38 +630,76 @@ class OnlineSqlRepository {
                         )
                     )
                 )
-                val rows = results.firstOrNull()?.rows ?: emptyList()
-                rows.mapNotNull { row ->
-                    val uid = row.stringOrNull(0) ?: return@mapNotNull null
-                    val fullName = row.stringOrNull(1).orEmpty().ifBlank { "Pengguna" }
-                    val username = row.stringOrNull(2).orEmpty().ifBlank { uid }
-                    val passwordHash = row.stringOrNull(3).orEmpty()
-                    val roleStr = row.stringOrNull(4).orEmpty()
-                    val role = if (roleStr.equals("ADMIN", ignoreCase = true)) UserRole.ADMIN else UserRole.VIEWER
-                    val isActive = row.intOrZero(5) != 0
-                    val photoUrl = row.stringOrNull(6).orEmpty()
-                    val createdAtMs = row.longOrZero(7)
-                    val lastSeenMs = row.longOrZero(8)
-                    val lat = row.doubleOrNull(9)
-                    val lng = row.doubleOrNull(10)
-                    val locUpdated = row.longOrZero(11)
-                    UserAccount(
-                        id = uid,
-                        fullName = fullName,
-                        username = username,
-                        passwordHash = passwordHash,
-                        role = role,
-                        isActive = isActive,
-                        profilePhotoUri = photoUrl,
-                        createdAtMs = createdAtMs,
-                        lastSeenEpochMs = lastSeenMs,
-                        latitude = lat,
-                        longitude = lng,
-                        locationUpdatedAtMs = locUpdated
-                    )
-                }
+                mapUserRows(results.firstOrNull()?.rows ?: emptyList())
             }
         }
+
+    /**
+     * Fetches active team users + customer table count & max(updated_at_ms) in a single pipeline roundtrip
+     * for lightweight real-time presence and incremental database sync.
+     */
+    suspend fun fetchUsersAndCustomerMetaFromSql(
+        config: OnlineSqlConfig
+    ): Result<PresenceAndMetaSyncResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureSchema(config).getOrThrow()
+            val results = executePipeline(
+                config,
+                listOf(
+                    SqlStatement(
+                        """
+                        SELECT uid, full_name, username, password_hash, role, is_active, photo_url,
+                               created_at_ms, last_seen_ms, latitude, longitude, location_updated_at_ms
+                        FROM users
+                        ORDER BY full_name ASC
+                        """.trimIndent()
+                    ),
+                    SqlStatement("SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0) FROM customers")
+                )
+            )
+            val users = mapUserRows(results.getOrNull(0)?.rows ?: emptyList())
+            val metaRow = results.getOrNull(1)?.rows?.firstOrNull()
+            PresenceAndMetaSyncResult(
+                users = users,
+                customerMeta = SqlCustomerMeta(
+                    totalCount = metaRow?.intOrZero(0) ?: 0,
+                    maxUpdatedAtMs = metaRow?.longOrZero(1) ?: 0L
+                )
+            )
+        }
+    }
+
+    private fun mapUserRows(rows: List<SqlRow>): List<UserAccount> {
+        return rows.mapNotNull { row ->
+            val uid = row.stringOrNull(0) ?: return@mapNotNull null
+            val fullName = row.stringOrNull(1).orEmpty().ifBlank { "Pengguna" }
+            val username = row.stringOrNull(2).orEmpty().ifBlank { uid }
+            val passwordHash = row.stringOrNull(3).orEmpty()
+            val roleStr = row.stringOrNull(4).orEmpty()
+            val role = if (roleStr.equals("ADMIN", ignoreCase = true)) UserRole.ADMIN else UserRole.VIEWER
+            val isActive = row.intOrZero(5) != 0
+            val photoUrl = row.stringOrNull(6).orEmpty()
+            val createdAtMs = row.longOrZero(7)
+            val lastSeenMs = row.longOrZero(8)
+            val lat = row.doubleOrNull(9)
+            val lng = row.doubleOrNull(10)
+            val locUpdated = row.longOrZero(11)
+            UserAccount(
+                id = uid,
+                fullName = fullName,
+                username = username,
+                passwordHash = passwordHash,
+                role = role,
+                isActive = isActive,
+                profilePhotoUri = photoUrl,
+                createdAtMs = createdAtMs,
+                lastSeenEpochMs = lastSeenMs,
+                latitude = lat,
+                longitude = lng,
+                locationUpdatedAtMs = locUpdated
+            )
+        }
+    }
 
     suspend fun authenticateUserInSql(
         config: OnlineSqlConfig,

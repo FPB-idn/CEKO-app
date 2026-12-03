@@ -21,7 +21,8 @@ data class OnlineSqlConfig(
     val sqlAdminsCount: Int = 0,
     val sqlUsersCount: Int = 0,
     val sqlCustomersCount: Int = 0,
-    val lastStatusMessage: String = ""
+    val lastStatusMessage: String = "",
+    val lastCustomerCursorMs: Long = 0L
 ) {
     val isConfigured: Boolean
         get() = endpointUrl.isNotBlank() && authToken.isNotBlank()
@@ -37,19 +38,32 @@ class SqlDatabasePreferencesStore(private val context: Context) {
         val USERS_COUNT = intPreferencesKey("online_sql_users_count")
         val CUSTOMERS_COUNT = intPreferencesKey("online_sql_customers_count")
         val LAST_STATUS = stringPreferencesKey("online_sql_last_status")
+        val LAST_CUSTOMER_CURSOR_MS = longPreferencesKey("online_sql_last_customer_cursor_ms")
     }
 
     companion object {
         const val DEFAULT_TURSO_ENDPOINT_URL = "libsql://ceko-cekto-fpb-1.aws-ap-southeast-1.turso.io"
+
+        internal fun sanitizeUrl(raw: String?): String {
+            val clean = raw.orEmpty().trim().trim('"')
+            return if (clean.isBlank() ||
+                clean.equals("MY_ONLINE_SQL_URL", ignoreCase = true) ||
+                clean.equals("null", ignoreCase = true)
+            ) "" else clean
+        }
+
+        internal fun sanitizeToken(raw: String?): String {
+            val clean = raw.orEmpty().trim().trim('"')
+            return if (clean.isBlank() ||
+                clean.equals("MY_ONLINE_SQL_AUTH_TOKEN", ignoreCase = true) ||
+                clean.equals("null", ignoreCase = true)
+            ) "" else clean
+        }
     }
 
     fun buildDefaultConfig(): OnlineSqlConfig {
-        val defaultUrl = BuildConfig.ONLINE_SQL_URL.trim().trim('"')
-            .takeIf { it.isNotBlank() && it != "MY_ONLINE_SQL_URL" }
-            ?: DEFAULT_TURSO_ENDPOINT_URL
-        val defaultToken = BuildConfig.ONLINE_SQL_AUTH_TOKEN.trim().trim('"')
-            .takeUnless { it == "MY_ONLINE_SQL_AUTH_TOKEN" }
-            .orEmpty()
+        val defaultUrl = sanitizeUrl(BuildConfig.ONLINE_SQL_URL).ifBlank { DEFAULT_TURSO_ENDPOINT_URL }
+        val defaultToken = sanitizeToken(BuildConfig.ONLINE_SQL_AUTH_TOKEN)
         return OnlineSqlConfig(
             endpointUrl = defaultUrl,
             authToken = defaultToken
@@ -59,20 +73,23 @@ class SqlDatabasePreferencesStore(private val context: Context) {
     val sqlConfigFlow: Flow<OnlineSqlConfig> = context.sqlPrefsDataStore.data.map { prefs ->
         val defaults = buildDefaultConfig()
         OnlineSqlConfig(
-            endpointUrl = prefs[Keys.ENDPOINT_URL]?.takeIf { it.isNotBlank() } ?: defaults.endpointUrl,
-            authToken = prefs[Keys.AUTH_TOKEN]?.takeIf { it.isNotBlank() } ?: defaults.authToken,
+            endpointUrl = sanitizeUrl(prefs[Keys.ENDPOINT_URL]).ifBlank { defaults.endpointUrl },
+            authToken = sanitizeToken(prefs[Keys.AUTH_TOKEN]).ifBlank { defaults.authToken },
             lastSyncEpochMs = prefs[Keys.LAST_SYNC_MS] ?: 0L,
             sqlAdminsCount = prefs[Keys.ADMINS_COUNT] ?: 0,
             sqlUsersCount = prefs[Keys.USERS_COUNT] ?: 0,
             sqlCustomersCount = prefs[Keys.CUSTOMERS_COUNT] ?: 0,
-            lastStatusMessage = prefs[Keys.LAST_STATUS].orEmpty()
+            lastStatusMessage = prefs[Keys.LAST_STATUS].orEmpty(),
+            lastCustomerCursorMs = prefs[Keys.LAST_CUSTOMER_CURSOR_MS] ?: 0L
         )
     }
 
     suspend fun saveCredentials(endpointUrl: String, authToken: String) {
+        val cleanUrl = sanitizeUrl(endpointUrl)
+        val cleanToken = sanitizeToken(authToken)
         context.sqlPrefsDataStore.edit { prefs ->
-            prefs[Keys.ENDPOINT_URL] = endpointUrl.trim()
-            prefs[Keys.AUTH_TOKEN] = authToken.trim()
+            if (cleanUrl.isNotBlank()) prefs[Keys.ENDPOINT_URL] = cleanUrl else prefs.remove(Keys.ENDPOINT_URL)
+            if (cleanToken.isNotBlank()) prefs[Keys.AUTH_TOKEN] = cleanToken else prefs.remove(Keys.AUTH_TOKEN)
         }
     }
 
@@ -80,7 +97,8 @@ class SqlDatabasePreferencesStore(private val context: Context) {
         adminsCount: Int,
         usersCount: Int,
         customersCount: Int,
-        statusMessage: String
+        statusMessage: String,
+        customerCursorMs: Long? = null
     ) {
         context.sqlPrefsDataStore.edit { prefs ->
             prefs[Keys.LAST_SYNC_MS] = System.currentTimeMillis()
@@ -88,6 +106,23 @@ class SqlDatabasePreferencesStore(private val context: Context) {
             prefs[Keys.USERS_COUNT] = usersCount
             prefs[Keys.CUSTOMERS_COUNT] = customersCount
             prefs[Keys.LAST_STATUS] = statusMessage
+            if (customerCursorMs != null && customerCursorMs > 0L) {
+                val prev = prefs[Keys.LAST_CUSTOMER_CURSOR_MS] ?: 0L
+                prefs[Keys.LAST_CUSTOMER_CURSOR_MS] = maxOf(prev, customerCursorMs)
+            }
+        }
+    }
+
+    suspend fun updateCustomerCursor(customerCursorMs: Long, customersCount: Int? = null) {
+        context.sqlPrefsDataStore.edit { prefs ->
+            prefs[Keys.LAST_SYNC_MS] = System.currentTimeMillis()
+            if (customerCursorMs > 0L) {
+                val prev = prefs[Keys.LAST_CUSTOMER_CURSOR_MS] ?: 0L
+                prefs[Keys.LAST_CUSTOMER_CURSOR_MS] = maxOf(prev, customerCursorMs)
+            }
+            if (customersCount != null) {
+                prefs[Keys.CUSTOMERS_COUNT] = customersCount
+            }
         }
     }
 

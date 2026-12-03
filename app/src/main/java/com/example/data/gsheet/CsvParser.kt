@@ -64,6 +64,37 @@ object CsvParser {
         "Keterangan tambahan"
     )
 
+    val FULL_DATABASE_HEADERS = listOf(
+        "id",
+        "no_urut",
+        "id_pelanggan",
+        "nama",
+        "alamat",
+        "tarif",
+        "daya",
+        "gardu",
+        "tiang",
+        "telepon",
+        "email",
+        "kategori_dlpd",
+        "sub_dlpd",
+        "tanggal_terakhir_diperiksa",
+        "latitude",
+        "longitude",
+        "maps_url",
+        "foto_lokasi",
+        "keterangan",
+        "inspection_status",
+        "inspection_reason",
+        "inspected_by",
+        "inspected_at_ms",
+        "inspection_photo_url",
+        "inspection_photo_timestamp_ms",
+        "inspection_photo_lat",
+        "inspection_photo_lng",
+        "gps_corrected"
+    )
+
     val INSPECTED_EXPORT_HEADERS = listOf(
         "No",
         "IDPELANGGAN",
@@ -397,32 +428,61 @@ object CsvParser {
     }
 
     fun writeCustomersToCsv(customers: List<Customer>, writer: BufferedWriter) {
-        writer.write(CANONICAL_HEADERS.joinToString(",") { escapeCsvCell(it) })
+        writer.write(FULL_DATABASE_HEADERS.joinToString(",") { escapeCsvCell(it) })
         writer.newLine()
+        val lineSb = StringBuilder(256)
         customers.forEachIndexed { index, c ->
-            val latStr = c.latitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
-            val lngStr = c.longitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
-            val cols = listOf(
-                c.no.ifBlank { (index + 1).toString() },
-                c.idPelanggan.ifBlank { c.id },
-                c.name,
-                c.address,
-                c.tarif,
-                c.daya,
-                c.gardu,
-                c.tiang,
-                latStr,
-                lngStr,
-                c.housePhotoUrl,
-                c.effectiveDlpdCategory,
-                c.subDlpd,
-                c.tanggalTerakhirDiperiksa,
-                c.notes
-            )
-            writer.write(cols.joinToString(",") { escapeCsvCell(it) })
+            lineSb.setLength(0)
+            appendCsvField(lineSb, c.id, first = true)
+            appendCsvField(lineSb, c.no.ifBlank { (index + 1).toString() })
+            appendCsvField(lineSb, c.idPelanggan.ifBlank { c.id })
+            appendCsvField(lineSb, c.name)
+            appendCsvField(lineSb, c.address)
+            appendCsvField(lineSb, c.tarif)
+            appendCsvField(lineSb, c.daya)
+            appendCsvField(lineSb, c.gardu)
+            appendCsvField(lineSb, c.tiang)
+            appendCsvField(lineSb, c.phone)
+            appendCsvField(lineSb, c.email)
+            appendCsvField(lineSb, c.effectiveDlpdCategory)
+            appendCsvField(lineSb, c.subDlpd)
+            appendCsvField(lineSb, c.tanggalTerakhirDiperiksa)
+            appendCsvField(lineSb, c.latitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty())
+            appendCsvField(lineSb, c.longitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty())
+            appendCsvField(lineSb, c.mapsUrl)
+            appendCsvField(lineSb, c.housePhotoUrl)
+            appendCsvField(lineSb, c.notes)
+            appendCsvField(lineSb, c.inspectionStatus)
+            appendCsvField(lineSb, c.inspectionReason)
+            appendCsvField(lineSb, c.inspectedBy)
+            appendCsvField(lineSb, if (c.inspectedAtMs > 0L) c.inspectedAtMs.toString() else "0")
+            appendCsvField(lineSb, c.inspectionPhotoUrl)
+            appendCsvField(lineSb, if (c.inspectionPhotoTimestampMs > 0L) c.inspectionPhotoTimestampMs.toString() else "0")
+            appendCsvField(lineSb, c.inspectionPhotoLat?.let { String.format(Locale.US, "%.6f", it) }.orEmpty())
+            appendCsvField(lineSb, c.inspectionPhotoLng?.let { String.format(Locale.US, "%.6f", it) }.orEmpty())
+            appendCsvField(lineSb, if (c.gpsCorrected) "1" else "0")
+            writer.write(lineSb.toString())
             writer.newLine()
         }
         writer.flush()
+    }
+
+    private fun appendCsvField(sb: StringBuilder, value: String, first: Boolean = false) {
+        if (!first) sb.append(',')
+        val needsQuotes = value.indexOf(',') >= 0 ||
+            value.indexOf('"') >= 0 ||
+            value.indexOf('\n') >= 0 ||
+            value.indexOf('\r') >= 0
+        if (!needsQuotes) {
+            sb.append(value)
+            return
+        }
+        sb.append('"')
+        for (i in value.indices) {
+            val ch = value[i]
+            if (ch == '"') sb.append("\"\"") else sb.append(ch)
+        }
+        sb.append('"')
     }
 
     fun exportCustomersToCsv(customers: List<Customer>): String {

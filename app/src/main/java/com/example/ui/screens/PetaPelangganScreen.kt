@@ -339,12 +339,29 @@ fun PetaPelangganScreen(
         }
     }
 
-    // Viewport bounding-box filtering + spatial grid clustering on Dispatchers.Default for 100k scalability
-    // Also renders live online team user markers visually distinct from customer TO pins.
+    // Viewport bounding-box filtering + spatial grid clustering on Dispatchers.Default for 100k scalability.
+    // Separated from frequent GPS / online-user presence updates so 40k pins are never re-clustered on GPS ticks.
+    var renderNodes by remember { mutableStateOf<List<MapRenderNode>>(emptyList()) }
     LaunchedEffect(
         mappableCustomers,
         currentBoundingBox,
         currentZoom,
+        uiState.selectedCustomer?.id
+    ) {
+        val selectedId = uiState.selectedCustomer?.id
+        val computed = withContext(Dispatchers.Default) {
+            buildClusteredMapNodes(
+                customers = mappableCustomers,
+                viewport = currentBoundingBox,
+                selectedCustomerId = selectedId
+            )
+        }
+        renderNodes = computed
+        renderedPinCount = computed.size
+    }
+
+    LaunchedEffect(
+        renderNodes,
         uiState.selectedCustomer?.id,
         uiState.userLocation,
         uiState.onlineUsers,
@@ -352,15 +369,6 @@ fun PetaPelangganScreen(
         selectedOnlineUser?.id
     ) {
         val selectedId = uiState.selectedCustomer?.id
-        val renderNodes = withContext(Dispatchers.Default) {
-            buildClusteredMapNodes(
-                customers = mappableCustomers,
-                viewport = currentBoundingBox,
-                selectedCustomerId = selectedId
-            )
-        }
-        renderedPinCount = renderNodes.size
-
         mapView.overlays.clear()
 
         renderNodes.forEach { node ->
