@@ -30,21 +30,26 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.Assessment
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EventAvailable
 import androidx.compose.material.icons.rounded.FolderShared
+import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MailOutline
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
@@ -101,11 +106,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.sql.OnlineSqlRepository
 import com.example.model.Customer
+import com.example.model.ToInspectionStatus
 import com.example.model.UserAccount
 import com.example.model.UserRole
 import com.example.ui.CustomerUiState
 import com.example.ui.SyncUiState
 import com.example.ui.components.CategoryBadge
+import com.example.ui.components.InspectionStatusBadge
 import com.example.ui.components.PhotoSourcePickerDialog
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.rememberPhotoPickerActions
@@ -114,9 +121,13 @@ import com.example.util.LocationAndIntentHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private enum class AdminDashboardTab(val label: String) {
     SQL_DATABASE("Database SQL"),
+    INSPECTION_REPORT("Report TO"),
     USERS("User & Admin")
 }
 
@@ -125,6 +136,33 @@ private enum class UserFilterOption(val label: String) {
     ADMIN("Admin"),
     VIEWER("Lihat Peta")
 }
+
+private data class InspectorReportStat(
+    val inspectorName: String,
+    val totalCount: Int,
+    val sudahPeriksaCount: Int,
+    val tidakKetemuCount: Int,
+    val alasanLainCount: Int
+)
+
+private data class DlpdReportStat(
+    val dlpd: String,
+    val inspectedCount: Int
+)
+
+private data class InspectionReportSummary(
+    val totalCustomers: Int = 0,
+    val completedCount: Int = 0,
+    val pendingCount: Int = 0,
+    val sudahPeriksaCount: Int = 0,
+    val tidakKetemuCount: Int = 0,
+    val alasanLainCount: Int = 0,
+    val gpsCorrectedCount: Int = 0,
+    val withPhotoCount: Int = 0,
+    val perInspector: List<InspectorReportStat> = emptyList(),
+    val perDlpd: List<DlpdReportStat> = emptyList(),
+    val filteredInspected: List<Customer> = emptyList()
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -141,6 +179,7 @@ fun AdminMenuScreen(
     onExportGoogleSheetToSql: (sheetUrl: String, targetSqlUri: Uri, includeAccounts: Boolean, alsoSyncToOnlineDb: Boolean) -> Unit,
     onExportCsvFileToSql: (sourceCsvUri: Uri, targetSqlUri: Uri, includeAccounts: Boolean, alsoSyncToOnlineDb: Boolean) -> Unit,
     onExportAccountDb: (Uri) -> Unit,
+    onExportInspectedCustomers: (Uri, Boolean) -> Unit = { _, _ -> },
     onUpdateSqlConfig: (endpointUrl: String, authToken: String, syncNow: Boolean, onDone: () -> Unit) -> Unit,
     onShareDatabaseFile: () -> Unit,
     onRefreshSync: () -> Unit,
@@ -228,6 +267,22 @@ fun AdminMenuScreen(
         onUpdateOwnProfilePhoto(uri)
     }
 
+    var reportSearchQuery by remember { mutableStateOf("") }
+    var reportStatusFilter by remember { mutableStateOf<ToInspectionStatus?>(null) }
+    var reportVisibleLimit by remember(reportSearchQuery, reportStatusFilter) { mutableIntStateOf(80) }
+
+    val exportInspectedExcelLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/vnd.ms-excel")
+    ) { uri ->
+        if (uri != null) onExportInspectedCustomers(uri, true)
+    }
+
+    val exportInspectedCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        if (uri != null) onExportInspectedCustomers(uri, false)
+    }
+
     val exportAccountLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv")
     ) { uri ->
@@ -266,6 +321,88 @@ fun AdminMenuScreen(
         if (sourceUri != null) {
             pendingCsvUriForSql = sourceUri
             csvCreateSqlLauncher.launch("topcer_gsheet_export.sql")
+        }
+    }
+
+    val reportSummary by produceState(
+        initialValue = InspectionReportSummary(totalCustomers = uiState.allCustomers.size),
+        key1 = uiState.allCustomers,
+        key2 = reportSearchQuery,
+        key3 = reportStatusFilter
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val all = uiState.allCustomers
+            val inspected = all.filter { it.isToCompleted }
+            var sudah = 0
+            var tidakKetemu = 0
+            var alasanLain = 0
+            var gpsCorrected = 0
+            var withPhoto = 0
+            val inspectorCounts = HashMap<String, IntArray>() // [total, sudah, tdkKetemu, alasanLain]
+            val dlpdCounts = HashMap<String, Int>()
+
+            for (c in inspected) {
+                val st = c.resolvedInspectionStatus
+                when (st) {
+                    ToInspectionStatus.SUDAH_PERIKSA -> sudah++
+                    ToInspectionStatus.TIDAK_KETEMU -> tidakKetemu++
+                    ToInspectionStatus.ALASAN_LAIN -> alasanLain++
+                    else -> Unit
+                }
+                if (c.gpsCorrected) gpsCorrected++
+                if (c.inspectionPhotoUrl.isNotBlank()) withPhoto++
+
+                val inspector = c.inspectedBy.trim().ifBlank { "Belum Tercatat" }
+                val arr = inspectorCounts.getOrPut(inspector) { IntArray(4) }
+                arr[0]++
+                when (st) {
+                    ToInspectionStatus.SUDAH_PERIKSA -> arr[1]++
+                    ToInspectionStatus.TIDAK_KETEMU -> arr[2]++
+                    ToInspectionStatus.ALASAN_LAIN -> arr[3]++
+                    else -> Unit
+                }
+
+                val dlpdKey = c.effectiveDlpdCategory.ifBlank { "Lainnya" }
+                dlpdCounts[dlpdKey] = (dlpdCounts[dlpdKey] ?: 0) + 1
+            }
+
+            val q = reportSearchQuery.trim().lowercase(Locale.ROOT)
+            val filtered = inspected.filter { c ->
+                val matchesStatus = reportStatusFilter == null || c.resolvedInspectionStatus == reportStatusFilter
+                val matchesQuery = q.isBlank() ||
+                    c.name.lowercase(Locale.ROOT).contains(q) ||
+                    c.idPelanggan.lowercase(Locale.ROOT).contains(q) ||
+                    c.inspectedBy.lowercase(Locale.ROOT).contains(q) ||
+                    c.inspectionReason.lowercase(Locale.ROOT).contains(q) ||
+                    c.effectiveDlpdCategory.lowercase(Locale.ROOT).contains(q)
+                matchesStatus && matchesQuery
+            }.sortedByDescending { it.inspectedAtMs }
+
+            InspectionReportSummary(
+                totalCustomers = all.size,
+                completedCount = inspected.size,
+                pendingCount = (all.size - inspected.size).coerceAtLeast(0),
+                sudahPeriksaCount = sudah,
+                tidakKetemuCount = tidakKetemu,
+                alasanLainCount = alasanLain,
+                gpsCorrectedCount = gpsCorrected,
+                withPhotoCount = withPhoto,
+                perInspector = inspectorCounts.entries
+                    .map { (name, arr) ->
+                        InspectorReportStat(
+                            inspectorName = name,
+                            totalCount = arr[0],
+                            sudahPeriksaCount = arr[1],
+                            tidakKetemuCount = arr[2],
+                            alasanLainCount = arr[3]
+                        )
+                    }
+                    .sortedByDescending { it.totalCount },
+                perDlpd = dlpdCounts.entries
+                    .map { (dlpd, count) -> DlpdReportStat(dlpd, count) }
+                    .sortedByDescending { it.inspectedCount },
+                filteredInspected = filtered
+            )
         }
     }
 
@@ -348,7 +485,7 @@ fun AdminMenuScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Dasbor Admin • TOPCER v2.0",
+                            text = "Dasbor Admin • TOPCER v2.1",
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(
@@ -515,7 +652,7 @@ fun AdminMenuScreen(
                 }
             }
 
-            // Segmented Switcher between Online SQL Database & User/Admin Management
+            // Segmented Switcher between Online SQL Database, Inspection Report TO, & User/Admin Management
             item {
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     AdminDashboardTab.entries.forEachIndexed { index, tab ->
@@ -529,10 +666,10 @@ fun AdminMenuScreen(
                             icon = {
                                 SegmentedButtonDefaults.Icon(active = activeTab == tab) {
                                     Icon(
-                                        imageVector = if (tab == AdminDashboardTab.SQL_DATABASE) {
-                                            Icons.Rounded.Storage
-                                        } else {
-                                            Icons.Rounded.People
+                                        imageVector = when (tab) {
+                                            AdminDashboardTab.SQL_DATABASE -> Icons.Rounded.Storage
+                                            AdminDashboardTab.INSPECTION_REPORT -> Icons.Rounded.Assessment
+                                            AdminDashboardTab.USERS -> Icons.Rounded.People
                                         },
                                         contentDescription = null,
                                         modifier = Modifier.size(18.dp)
@@ -540,7 +677,11 @@ fun AdminMenuScreen(
                                 }
                             },
                             modifier = Modifier.testTag(
-                                if (tab == AdminDashboardTab.SQL_DATABASE) "dashboard_tab_sql" else "dashboard_tab_users"
+                                when (tab) {
+                                    AdminDashboardTab.SQL_DATABASE -> "dashboard_tab_sql"
+                                    AdminDashboardTab.INSPECTION_REPORT -> "dashboard_tab_report"
+                                    AdminDashboardTab.USERS -> "dashboard_tab_users"
+                                }
                             )
                         ) {
                             Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1139,6 +1280,364 @@ fun AdminMenuScreen(
                         }
                     }
                 }
+            } else if (activeTab == AdminDashboardTab.INSPECTION_REPORT) {
+                // Report & Export of Inspected Customers
+                item {
+                    Card(
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Assessment,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Report Rincian TO Terperiksa",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Text(
+                                        text = "Rekap jumlah pelanggan sudah diperiksa beserta rincian petugas, DLPD, foto, dan ekspor Excel / CSV.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
+                            val progressPct = if (reportSummary.totalCustomers > 0) {
+                                (reportSummary.completedCount * 100.0) / reportSummary.totalCustomers
+                            } else 0.0
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${reportSummary.completedCount} / ${reportSummary.totalCustomers} Pelanggan Terperiksa",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = String.format(Locale.US, "%.1f%%", progressPct),
+                                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFontFamily),
+                                        color = Color(0xFF15803D)
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = {
+                                        if (reportSummary.totalCustomers > 0) {
+                                            (reportSummary.completedCount.toFloat() / reportSummary.totalCustomers).coerceIn(0f, 1f)
+                                        } else 0f
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ReportMetricTile(
+                                    label = "Sudah Periksa",
+                                    value = reportSummary.sudahPeriksaCount.toString(),
+                                    accentColor = Color(0xFF15803D),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                ReportMetricTile(
+                                    label = "Tidak Ketemu",
+                                    value = reportSummary.tidakKetemuCount.toString(),
+                                    accentColor = Color(0xFFD97706),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                ReportMetricTile(
+                                    label = "Alasan Lain",
+                                    value = reportSummary.alasanLainCount.toString(),
+                                    accentColor = Color(0xFF2563EB),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ReportMetricTile(
+                                    label = "Belum Diperiksa",
+                                    value = reportSummary.pendingCount.toString(),
+                                    accentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                ReportMetricTile(
+                                    label = "Foto Hasil",
+                                    value = reportSummary.withPhotoCount.toString(),
+                                    accentColor = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                ReportMetricTile(
+                                    label = "Koreksi GPS",
+                                    value = reportSummary.gpsCorrectedCount.toString(),
+                                    accentColor = Color(0xFF7C3AED),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            val dateStamp = remember {
+                                SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        exportInspectedExcelLauncher.launch("report_to_terperiksa_$dateStamp.xls")
+                                    },
+                                    enabled = reportSummary.completedCount > 0,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("report_export_excel_button")
+                                ) {
+                                    Icon(Icons.Rounded.TableChart, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Ekspor Excel (.xls)", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        exportInspectedCsvLauncher.launch("report_to_terperiksa_$dateStamp.csv")
+                                    },
+                                    enabled = reportSummary.completedCount > 0,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("report_export_csv_button")
+                                ) {
+                                    Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Ekspor CSV (.csv)", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (reportSummary.perInspector.isNotEmpty()) {
+                    item {
+                        Card(
+                            shape = MaterialTheme.shapes.large,
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Rincian Jumlah Per Petugas (${reportSummary.perInspector.size} petugas)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                reportSummary.perInspector.forEach { stat ->
+                                    Surface(
+                                        shape = MaterialTheme.shapes.small,
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = stat.inspectorName,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "Sudah: ${stat.sudahPeriksaCount} • Tdk Ketemu: ${stat.tidakKetemuCount} • Lain: ${stat.alasanLainCount}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = MaterialTheme.colorScheme.primaryContainer
+                                            ) {
+                                                Text(
+                                                    text = "${stat.totalCount} TO",
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (reportSummary.perDlpd.isNotEmpty()) {
+                    item {
+                        Card(
+                            shape = MaterialTheme.shapes.large,
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Rincian Pelanggan Terperiksa Per DLPD",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    reportSummary.perDlpd.forEach { d ->
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = d.dlpd,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                Text(
+                                                    text = "${d.inspectedCount}",
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = reportSearchQuery,
+                            onValueChange = { reportSearchQuery = it },
+                            placeholder = { Text("Cari nama, IDPEL, petugas, alasan pemeriksaan…") },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("report_search_input")
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilterChip(
+                                selected = reportStatusFilter == null,
+                                onClick = { reportStatusFilter = null },
+                                label = { Text("Semua (${reportSummary.completedCount})") }
+                            )
+                            listOf(
+                                ToInspectionStatus.SUDAH_PERIKSA to reportSummary.sudahPeriksaCount,
+                                ToInspectionStatus.TIDAK_KETEMU to reportSummary.tidakKetemuCount,
+                                ToInspectionStatus.ALASAN_LAIN to reportSummary.alasanLainCount
+                            ).forEach { (st, cnt) ->
+                                FilterChip(
+                                    selected = reportStatusFilter == st,
+                                    onClick = { reportStatusFilter = if (reportStatusFilter == st) null else st },
+                                    label = { Text("${st.label} ($cnt)") }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val visibleReportRows = reportSummary.filteredInspected.take(reportVisibleLimit)
+                if (visibleReportRows.isEmpty()) {
+                    item {
+                        Card(
+                            shape = MaterialTheme.shapes.medium,
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(36.dp)
+                                )
+                                Text(
+                                    text = "Belum ada data TO terperiksa yang cocok",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "Tandai pelanggan dari Peta atau Daftar Pelanggan sebagai Sudah Periksa / Tidak Ketemu / Alasan Lain untuk melihat rincian di sini.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    items(
+                        items = visibleReportRows,
+                        key = { "report-row-${it.id}" }
+                    ) { customer ->
+                        InspectedReportCustomerCard(
+                            customer = customer,
+                            onEdit = { onEditCustomer(customer) }
+                        )
+                    }
+                    if (visibleReportRows.size < reportSummary.filteredInspected.size) {
+                        item(key = "report_load_more") {
+                            OutlinedButton(
+                                onClick = { reportVisibleLimit += 80 },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                            ) {
+                                Text("Muat +80 Data Terperiksa (${visibleReportRows.size}/${reportSummary.filteredInspected.size})")
+                            }
+                        }
+                    }
+                }
             } else {
                 // User & Admin Management Tab
                 item {
@@ -1679,6 +2178,7 @@ private fun EditUserDialog(
     var newPassword by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var pickedPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    var showPhotoSourceDialog by remember { mutableStateOf(false) }
 
     val photoActions = rememberPhotoPickerActions(cameraPrefix = "user_${user.id}") { uri ->
         pickedPhotoUri = uri
@@ -1691,7 +2191,7 @@ private fun EditUserDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     UserAvatar(
@@ -1701,26 +2201,16 @@ private fun EditUserDialog(
                         size = 48.dp
                     )
                     OutlinedButton(
-                        onClick = photoActions.captureFromCamera,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        onClick = { showPhotoSourceDialog = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier
                             .weight(1f)
                             .minimumInteractiveComponentSize()
+                            .testTag("edit_user_photo_button")
                     ) {
-                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Kamera", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = photoActions.pickFromGallery,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Galeri", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Ubah Foto", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     }
                 }
                 OutlinedTextField(
@@ -1785,6 +2275,15 @@ private fun EditUserDialog(
             }
         }
     )
+
+    if (showPhotoSourceDialog) {
+        PhotoSourcePickerDialog(
+            title = "Ubah Foto @${user.username}",
+            onDismiss = { showPhotoSourceDialog = false },
+            onCamera = photoActions.captureFromCamera,
+            onGallery = photoActions.pickFromGallery
+        )
+    }
 }
 
 @Composable
@@ -1889,4 +2388,132 @@ private fun CreateUserAccountDialog(
             }
         }
     )
+}
+
+@Composable
+private fun ReportMetricTile(
+    label: String,
+    value: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = accentColor.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.25f)),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                fontWeight = FontWeight.Bold,
+                color = accentColor
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InspectedReportCustomerCard(
+    customer: Customer,
+    onEdit: () -> Unit
+) {
+    Card(
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("report_customer_card_${customer.id}")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = customer.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = listOfNotNull(
+                            customer.idPelanggan.takeIf { it.isNotBlank() }?.let { "IDPEL: $it" },
+                            customer.tarifDayaSummary.takeIf { it.isNotBlank() },
+                            customer.effectiveDlpdCategory.takeIf { it.isNotBlank() }
+                        ).joinToString(" • "),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                InspectionStatusBadge(status = customer.resolvedInspectionStatus)
+            }
+
+            if (customer.inspectionReason.isNotBlank()) {
+                Text(
+                    text = "Catatan: ${customer.inspectionReason}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (customer.inspectedBy.isNotBlank()) {
+                    DashboardMetaChip("Petugas: ${customer.inspectedBy}")
+                }
+                val timeLabel = when {
+                    customer.inspectedAtMs > 0L -> LocationAndIntentHelper.formatTimestamp(customer.inspectedAtMs)
+                    customer.tanggalTerakhirDiperiksa.isNotBlank() -> customer.tanggalTerakhirDiperiksa
+                    else -> ""
+                }
+                if (timeLabel.isNotBlank()) {
+                    DashboardMetaChip(timeLabel, mono = true)
+                }
+                if (customer.inspectionPhotoUrl.isNotBlank()) {
+                    DashboardMetaChip("Foto Hasil ✓")
+                }
+                if (customer.gpsCorrected) {
+                    DashboardMetaChip("GPS Dikoreksi ✓")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(
+                    onClick = onEdit,
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Ubah Data")
+                }
+            }
+        }
+    }
 }

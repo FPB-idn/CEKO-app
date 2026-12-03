@@ -192,4 +192,140 @@ class GoogleSheetParserTest {
         assertTrue(!inactiveUser.isOnline(now))
         assertTrue(!loggedOutUser.isOnline(now))
     }
+
+    @Test
+    fun accountDatabaseFile_parsesBundledUsersCsvSchemaWithGps() {
+        val rawCsv = """
+            uid,full_name,username,password_hash,role,is_active,photo_url,created_at_ms,last_seen_ms,latitude,longitude,location_updated_at_ms
+            adm-01,Fajar Pratama,admin_fpb,hash123,ADMIN,1,,1700000000000,1700000005000,-6.7891,106.7822,1700000005000
+            usr-02,Petugas Lapangan,tim_cicurug,hash456,VIEWER,0,,1700000001000,0,,,
+        """.trimIndent()
+
+        val parsed = AccountDatabaseFileStore.parseAccountsFileContent(rawCsv)
+        assertEquals(2, parsed.size)
+        assertEquals("adm-01", parsed[0].id)
+        assertEquals(UserRole.ADMIN, parsed[0].role)
+        assertTrue(parsed[0].isActive)
+        assertTrue(parsed[0].hasValidLocation)
+        assertEquals(-6.7891, parsed[0].latitude!!, 0.0001)
+        assertEquals("tim_cicurug", parsed[1].username)
+        assertTrue(!parsed[1].isActive)
+        assertTrue(!parsed[1].hasValidLocation)
+    }
+
+    @Test
+    fun inspectedReportExport_generatesCsvAndExcelXmlForInspectedOnly() {
+        val customers = listOf(
+            com.example.model.Customer(
+                id = "c1",
+                no = "1",
+                idPelanggan = "537510001122",
+                name = "Budi & Rekan <TO>",
+                address = "Jl. Siliwangi Cicurug",
+                tarif = "R1",
+                daya = "1300",
+                kategoriDlpd = "KWH Macet",
+                latitude = -6.7851,
+                longitude = 106.7812,
+                inspectionStatus = "SUDAH_PERIKSA",
+                inspectionReason = "Segel utuh & meter normal",
+                inspectedBy = "Tim 1",
+                inspectedAtMs = 1_760_000_000_000L,
+                gpsCorrected = true
+            ),
+            com.example.model.Customer(
+                id = "c2",
+                no = "2",
+                idPelanggan = "537510009999",
+                name = "Belum Diperiksa",
+                address = "Cicurug",
+                inspectionStatus = ""
+            )
+        )
+
+        val csv = CsvParser.exportInspectedCustomersToCsv(customers)
+        assertTrue(csv.contains("537510001122"))
+        assertTrue(!csv.contains("537510009999"))
+        assertTrue(csv.contains("SUDAH_PERIKSA") || csv.contains("Sudah Periksa"))
+
+        val xml = CsvParser.exportInspectedCustomersToExcelXml(customers)
+        assertTrue(xml.contains("<Workbook"))
+        assertTrue(xml.contains("Budi &amp; Rekan &lt;TO&gt;"))
+        assertTrue(!xml.contains("537510009999"))
+    }
+
+    @Test
+    fun locationPreviewCandidates_providesFallbacksWhenNoCustomPhoto() {
+        val c = com.example.model.Customer(
+            id = "c1",
+            name = "Test",
+            address = "Cicurug",
+            latitude = -6.785,
+            longitude = 106.781
+        )
+        val candidates = com.example.util.LocationAndIntentHelper.buildLocationPreviewCandidates(c)
+        assertTrue(candidates.isNotEmpty())
+        assertTrue(candidates.any { it.url.contains("arcgisonline.com") || it.url.contains("openstreetmap.org") })
+        assertTrue(candidates.any { it.showPinOverlay })
+    }
+
+    @Test
+    fun canEditInspection_enforcesAdminOnlyLockWhenCompleted() {
+        val pendingCustomer = com.example.model.Customer(
+            id = "to-1",
+            name = "Belum Periksa",
+            inspectionStatus = ""
+        )
+        val completedCustomer = pendingCustomer.copy(
+            id = "to-2",
+            name = "Sudah Periksa",
+            inspectionStatus = "SUDAH_PERIKSA"
+        )
+        val viewer = UserAccount(
+            id = "u-view",
+            fullName = "Petugas Lapangan",
+            username = "petugas",
+            passwordHash = "h",
+            role = UserRole.VIEWER,
+            isActive = true
+        )
+        val admin = UserAccount(
+            id = "u-adm",
+            fullName = "Admin P2TL",
+            username = "admin",
+            passwordHash = "h",
+            role = UserRole.ADMIN,
+            isActive = true
+        )
+
+        assertTrue(com.example.ui.CustomerViewModel.canEditInspection(pendingCustomer, viewer))
+        assertTrue(com.example.ui.CustomerViewModel.canEditInspection(pendingCustomer, admin))
+        assertTrue(!com.example.ui.CustomerViewModel.canEditInspection(completedCustomer, viewer))
+        assertTrue(com.example.ui.CustomerViewModel.canEditInspection(completedCustomer, admin))
+    }
+
+    @Test
+    fun chatFileAttachment_andSizeFormatting_behaveCorrectly() {
+        val emptyMsg = com.example.model.ChatMessage(
+            id = "m1",
+            senderId = "u1",
+            senderName = "Tim",
+            senderUsername = "tim",
+            senderRole = UserRole.VIEWER,
+            message = "Halo",
+            timestampMs = 1L
+        )
+        val fileMsg = emptyMsg.copy(
+            id = "m2",
+            fileName = "BA_Pemeriksaan.pdf",
+            fileMimeType = "application/pdf",
+            fileSizeBytes = 2_621_440L,
+            fileDataUrl = "data:application/pdf;base64,JVBERi0xLjQK"
+        )
+        assertTrue(!emptyMsg.hasFileAttachment)
+        assertTrue(fileMsg.hasFileAttachment)
+        assertEquals(10L * 1024L * 1024L, com.example.util.FileAttachmentHelper.MAX_ATTACHMENT_BYTES)
+        assertEquals("2.50 MB", com.example.util.FileAttachmentHelper.formatFileSize(2_621_440L))
+        assertEquals("512 KB", com.example.util.FileAttachmentHelper.formatFileSize(512L * 1024L))
+    }
 }

@@ -53,7 +53,12 @@ data class Customer(
     val inspectionStatus: String = "",
     val inspectionReason: String = "",
     val inspectedBy: String = "",
-    val inspectedAtMs: Long = 0L
+    val inspectedAtMs: Long = 0L,
+    val inspectionPhotoUrl: String = "",
+    val inspectionPhotoTimestampMs: Long = 0L,
+    val inspectionPhotoLat: Double? = null,
+    val inspectionPhotoLng: Double? = null,
+    val gpsCorrected: Boolean = false
 ) {
     val resolvedInspectionStatus: ToInspectionStatus
         get() = ToInspectionStatus.fromRaw(inspectionStatus)

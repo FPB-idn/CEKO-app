@@ -138,7 +138,7 @@ fun LoginScreen(
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.ic_ceko_logo),
-                    contentDescription = "Logo TOPCER v2.0",
+                    contentDescription = "Logo TOPCER v2.1",
                     modifier = Modifier
                         .size(56.dp)
                         .clip(RoundedCornerShape(14.dp))
@@ -146,7 +146,7 @@ fun LoginScreen(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = "TOPCER v2.0",
+                        text = "TOPCER v2.1",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground
                     )
@@ -215,7 +215,7 @@ fun LoginScreen(
 
                     Image(
                         painter = painterResource(id = R.drawable.img_gsheet_map_hero),
-                        contentDescription = "Ilustrasi peta dan database pelanggan TOPCER v2.0",
+                        contentDescription = "Ilustrasi peta dan database pelanggan TOPCER v2.1",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -610,7 +610,14 @@ fun LoginScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
             Text(
-                text = "app made by FPB",
+                text = "Versi 2.1 (2026.12.02)",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "P2TL_CICURUG @2026",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

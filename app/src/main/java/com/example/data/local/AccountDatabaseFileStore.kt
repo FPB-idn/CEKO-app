@@ -176,17 +176,30 @@ class AccountDatabaseFileStore(context: Context) {
                 if (username.isBlank() || passwordHash.isBlank()) continue
                 val roleRaw = map["role"].orEmpty()
                 val role = if (roleRaw.equals("ADMIN", ignoreCase = true)) UserRole.ADMIN else UserRole.VIEWER
-                val isActive = !(map["isactive"] ?: map["is_active"] ?: "true").equals("false", ignoreCase = true)
+                val rawActive = (map["isactive"] ?: map["is_active"] ?: "true").trim()
+                val isActive = !(rawActive.equals("false", ignoreCase = true) || rawActive == "0")
+                val resolvedId = (map["id"] ?: map["uid"]).orEmpty().ifBlank { "usr-${username.hashCode()}" }
+                val resolvedPhoto = (map["profilephotouri"] ?: map["profile_photo_uri"] ?: map["photo_url"]).orEmpty()
+                val resolvedCreated = (map["createdatms"] ?: map["created_at_ms"])?.toLongOrNull()
+                    ?: System.currentTimeMillis()
+                val resolvedLastSeen = (map["lastseenepochms"] ?: map["last_seen_ms"])?.toLongOrNull() ?: 0L
+                val lat = map["latitude"]?.toDoubleOrNull()
+                val lng = map["longitude"]?.toDoubleOrNull()
+                val locUpdated = (map["location_updated_at_ms"] ?: map["locationupdatedatms"])?.toLongOrNull() ?: 0L
                 result.add(
                     UserAccount(
-                        id = map["id"].orEmpty().ifBlank { "usr-${username.hashCode()}" },
+                        id = resolvedId,
                         fullName = (map["fullname"] ?: map["full_name"] ?: map["nama"]).orEmpty().ifBlank { username },
                         username = username,
                         passwordHash = passwordHash,
                         role = role,
                         isActive = isActive,
-                        profilePhotoUri = (map["profilephotouri"] ?: map["profile_photo_uri"]).orEmpty(),
-                        createdAtMs = map["createdatms"]?.toLongOrNull() ?: System.currentTimeMillis()
+                        profilePhotoUri = resolvedPhoto,
+                        createdAtMs = resolvedCreated,
+                        lastSeenEpochMs = resolvedLastSeen,
+                        latitude = lat,
+                        longitude = lng,
+                        locationUpdatedAtMs = locUpdated
                     )
                 )
             }

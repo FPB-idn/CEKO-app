@@ -20,8 +20,15 @@ data class ChatMessage(
     val replyToSenderUsername: String = "",
     val replyToText: String = "",
     val mentionedUsernames: List<String> = emptyList(),
-    val timestampMs: Long = System.currentTimeMillis()
-)
+    val timestampMs: Long = System.currentTimeMillis(),
+    val fileName: String = "",
+    val fileMimeType: String = "",
+    val fileSizeBytes: Long = 0L,
+    val fileDataUrl: String = ""
+) {
+    val hasFileAttachment: Boolean
+        get() = fileName.isNotBlank() && fileDataUrl.isNotBlank()
+}
 
 @Serializable
 data class ChatCommunityState(

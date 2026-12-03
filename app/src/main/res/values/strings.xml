@@ -1,11 +1,11 @@
 <resources>
-    <string name="app_name">TOPCER v2.0</string>
+    <string name="app_name">TOPCER v2.1</string>
     <string name="app_subtitle">Peta dan database TO P2TL ULP CICURUG</string>
     <string name="nav_map">Peta</string>
     <string name="nav_customers">Data TO</string>
     <string name="nav_chat">Chat</string>
     <string name="nav_database">Database</string>
-    <string name="app_footer_credit">app made by FPB</string>
+    <string name="app_footer_credit">P2TL_CICURUG @2026</string>
     <string name="search_customers_hint">Cari nama, alamat, nomor HP…</string>
     <string name="category_all">Semua</string>
     <string name="sync_now">Sinkronkan</string>

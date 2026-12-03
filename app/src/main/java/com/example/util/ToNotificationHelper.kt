@@ -152,7 +152,7 @@ object ToNotificationHelper {
             "Pesan baru dari $senderName"
         }
         val body = messageText.take(180)
-        val pendingIntent = buildMainPendingIntent(context, 1003)
+        val pendingIntent = buildMainPendingIntent(context, 1003, openTab = "chat")
 
         val notification = NotificationCompat.Builder(context, CHAT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_bolt)
@@ -160,19 +160,27 @@ object ToNotificationHelper {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .build()
 
         runCatching {
-            NotificationManagerCompat.from(context)
-                .notify(2001 + (senderName.hashCode() and 0xFF), notification)
+            val notifId = 20000 + ((System.currentTimeMillis() and 0x7FFF).toInt())
+            NotificationManagerCompat.from(context).notify(notifId, notification)
         }
     }
 
-    private fun buildMainPendingIntent(context: Context, requestCode: Int): PendingIntent {
+    private fun buildMainPendingIntent(
+        context: Context,
+        requestCode: Int,
+        openTab: String = ""
+    ): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (openTab.isNotBlank()) {
+                putExtra("open_tab", openTab)
+            }
         }
         return PendingIntent.getActivity(
             context,

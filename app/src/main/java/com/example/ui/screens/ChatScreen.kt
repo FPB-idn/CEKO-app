@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
@@ -35,17 +38,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.HelpOutline
-import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PinDrop
 import androidx.compose.material.icons.rounded.Search
@@ -86,6 +89,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -103,9 +107,11 @@ import com.example.model.UserAccount
 import com.example.model.UserRole
 import com.example.ui.CustomerUiState
 import com.example.ui.components.FullScreenPhotoDialog
+import com.example.ui.components.PhotoSourcePickerDialog
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.rememberPhotoPickerActions
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.util.FileAttachmentHelper
 import com.example.util.ImageStorageHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -124,7 +130,7 @@ private val HighlightMentionRegex = Regex("""@[a-zA-Z0-9._-]{3,32}""")
 @Composable
 fun ChatScreen(
     uiState: CustomerUiState,
-    onSendMessage: (text: String, isQuestion: Boolean, referencedCustomer: Customer?, replyTo: ChatMessage?, imageUri: Uri?) -> Unit,
+    onSendMessage: (text: String, isQuestion: Boolean, referencedCustomer: Customer?, replyTo: ChatMessage?, imageUri: Uri?, fileUri: Uri?) -> Unit,
     onToggleChatDisabled: (Boolean) -> Unit,
     onClearAllChat: () -> Unit,
     onRefreshChat: () -> Unit,
@@ -137,18 +143,40 @@ fun ChatScreen(
         onDispose { onChatVisibilityChange(false) }
     }
 
+    val context = LocalContext.current
     var messageDraft by remember { mutableStateOf("") }
     var isQuestion by remember { mutableStateOf(false) }
     var attachedCustomer by remember { mutableStateOf<Customer?>(null) }
     var attachedImageUri by remember { mutableStateOf<Uri?>(null) }
+    var attachedFileUri by remember { mutableStateOf<Uri?>(null) }
+    var attachedFileMeta by remember { mutableStateOf<Pair<String, Long>?>(null) }
     var replyingTo by remember { mutableStateOf<ChatMessage?>(null) }
     var showCustomerPicker by remember { mutableStateOf(false) }
+    var showPhotoSourceDialog by remember { mutableStateOf(false) }
     var showOnlineUsersExpanded by remember { mutableStateOf(false) }
     var showClearChatConfirm by remember { mutableStateOf(false) }
     var fullScreenChatImageUrl by remember { mutableStateOf<String?>(null) }
 
     val photoActions = rememberPhotoPickerActions(cameraPrefix = "chat") { uri ->
         attachedImageUri = uri
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val (name, size) = FileAttachmentHelper.inspectFileMetadata(context, uri)
+            if (size > FileAttachmentHelper.MAX_ATTACHMENT_BYTES) {
+                Toast.makeText(
+                    context,
+                    "Ukuran file melebihi batas maksimum 10 MB.",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                attachedFileUri = uri
+                attachedFileMeta = name to size
+            }
+        }
     }
 
     val listState = rememberLazyListState()
@@ -593,7 +621,11 @@ fun ChatScreen(
                                         )
                                         Text(
                                             text = target.message.ifBlank {
-                                                if (target.imageUrl.isNotBlank()) "📷 Foto" else ""
+                                                when {
+                                                    target.hasFileAttachment -> "📎 ${target.fileName}"
+                                                    target.imageUrl.isNotBlank() -> "📷 Foto"
+                                                    else -> ""
+                                                }
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -661,6 +693,74 @@ fun ChatScreen(
                                         Icon(
                                             imageVector = Icons.Rounded.Close,
                                             contentDescription = "Hapus foto terlampir",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = attachedFileUri != null) {
+                        attachedFileMeta?.let { (fileName, fileSize) ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                                    .testTag("chat_file_preview_bar")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Description,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = fileName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val sizeText = if (fileSize > 0L) {
+                                            "${FileAttachmentHelper.formatFileSize(fileSize)} • Maks. 10 MB"
+                                        } else {
+                                            "Siap dikirim • Maks. 10 MB"
+                                        }
+                                        Text(
+                                            text = sizeText,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            attachedFileUri = null
+                                            attachedFileMeta = null
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Hapus file terlampir",
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
@@ -753,29 +853,29 @@ fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         IconButton(
-                            onClick = photoActions.captureFromCamera,
+                            onClick = { showPhotoSourceDialog = true },
                             enabled = canSend,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .testTag("chat_camera_button")
+                                .testTag("chat_photo_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.CameraAlt,
-                                contentDescription = "Ambil foto dari kamera",
+                                imageVector = Icons.Rounded.AddAPhoto,
+                                contentDescription = "Ambil atau pilih foto",
                                 tint = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
 
                         IconButton(
-                            onClick = photoActions.pickFromGallery,
+                            onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
                             enabled = canSend,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .testTag("chat_gallery_button")
+                                .testTag("chat_file_attach_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Image,
-                                contentDescription = "Pilih gambar dari galeri",
+                                imageVector = Icons.Rounded.AttachFile,
+                                contentDescription = "Lampirkan file maks 10 MB",
                                 tint = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -787,7 +887,7 @@ fun ChatScreen(
                             placeholder = {
                                 Text(
                                     if (!canSend) "Chat dinonaktifkan sementara oleh Admin"
-                                    else "Tulis pesan, @nama, atau kirim foto…"
+                                    else "Tulis pesan, foto, atau file (maks 10 MB)…"
                                 )
                             },
                             maxLines = 3,
@@ -803,22 +903,25 @@ fun ChatScreen(
 
                         FilledIconButton(
                             onClick = {
-                                if (messageDraft.isNotBlank() || attachedImageUri != null) {
+                                if (messageDraft.isNotBlank() || attachedImageUri != null || attachedFileUri != null) {
                                     onSendMessage(
                                         messageDraft,
                                         isQuestion,
                                         attachedCustomer,
                                         replyingTo,
-                                        attachedImageUri
+                                        attachedImageUri,
+                                        attachedFileUri
                                     )
                                     messageDraft = ""
                                     isQuestion = false
                                     attachedCustomer = null
                                     attachedImageUri = null
+                                    attachedFileUri = null
+                                    attachedFileMeta = null
                                     replyingTo = null
                                 }
                             },
-                            enabled = canSend && (messageDraft.isNotBlank() || attachedImageUri != null),
+                            enabled = canSend && (messageDraft.isNotBlank() || attachedImageUri != null || attachedFileUri != null),
                             colors = IconButtonDefaults.filledIconButtonColors(
                                 containerColor = MaterialTheme.colorScheme.primary,
                                 contentColor = MaterialTheme.colorScheme.onPrimary
@@ -837,6 +940,15 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    if (showPhotoSourceDialog) {
+        PhotoSourcePickerDialog(
+            title = "Kirim Foto di Chat",
+            onDismiss = { showPhotoSourceDialog = false },
+            onCamera = photoActions.captureFromCamera,
+            onGallery = photoActions.pickFromGallery
+        )
     }
 
     fullScreenChatImageUrl?.let { imgUrl ->
@@ -1048,6 +1160,8 @@ private fun ChatMessageBubble(
     onImageClick: (String) -> Unit
 ) {
     val isSenderAdmin = message.senderRole == UserRole.ADMIN
+    val bubbleContext = LocalContext.current
+    val bubbleScope = rememberCoroutineScope()
     val formattedTime = remember(message.timestampMs) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestampMs))
     }
@@ -1216,6 +1330,76 @@ private fun ChatMessageBubble(
                             .clip(RoundedCornerShape(12.dp))
                             .clickable { onImageClick(message.imageUrl) }
                     )
+                }
+
+                if (message.hasFileAttachment) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                bubbleScope.launch {
+                                    val openRes = FileAttachmentHelper.openAttachmentDataUrl(
+                                        context = bubbleContext,
+                                        fileName = message.fileName,
+                                        mimeType = message.fileMimeType,
+                                        dataUrl = message.fileDataUrl
+                                    )
+                                    if (openRes.isFailure) {
+                                        Toast.makeText(
+                                            bubbleContext,
+                                            openRes.exceptionOrNull()?.message ?: "Gagal membuka lampiran file.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                            .testTag("chat_file_bubble_${message.id}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Description,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = message.fileName.ifBlank { "Lampiran File" },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val sizeStr = if (message.fileSizeBytes > 0L) {
+                                    "${FileAttachmentHelper.formatFileSize(message.fileSizeBytes)} • Ketuk untuk buka"
+                                } else {
+                                    "Ketuk untuk buka"
+                                }
+                                Text(
+                                    text = sizeStr,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (message.message.isNotBlank()) {

@@ -2,7 +2,47 @@ package com.example.data.gsheet
 
 import com.example.model.Customer
 import com.example.model.SheetDiagnostics
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.StringReader
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+
+private enum class CsvColKind {
+    NO,
+    IDPEL,
+    LEGACY_ID,
+    NAME,
+    ADDRESS,
+    TARIF,
+    DAYA,
+    GARDU,
+    TIANG,
+    PHONE,
+    EMAIL,
+    KATEGORI_DLPD,
+    SUB_DLPD,
+    TANGGAL_PERIKSA,
+    IGNORED,
+    CATEGORY,
+    LAT,
+    LNG,
+    COORD,
+    MAPS_URL,
+    PHOTO_URL,
+    NOTES,
+    INSPECTION_STATUS,
+    INSPECTION_REASON,
+    INSPECTED_BY,
+    INSPECTED_AT_MS,
+    INSPECTION_PHOTO_URL,
+    INSPECTION_PHOTO_TS_MS,
+    INSPECTION_PHOTO_LAT,
+    INSPECTION_PHOTO_LNG,
+    GPS_CORRECTED,
+    EXTRA
+}
 
 object CsvParser {
 
@@ -24,43 +64,89 @@ object CsvParser {
         "Keterangan tambahan"
     )
 
+    val INSPECTED_EXPORT_HEADERS = listOf(
+        "No",
+        "IDPELANGGAN",
+        "Nama Pelanggan",
+        "Alamat",
+        "Tarif",
+        "Daya",
+        "Gardu",
+        "Tiang",
+        "Kategori DLPD",
+        "Sub DLPD",
+        "Status Pemeriksaan",
+        "Alasan / Catatan",
+        "Petugas Pemeriksa",
+        "Waktu Pemeriksaan",
+        "Tanggal Terakhir Diperiksa",
+        "Latitude",
+        "Longitude",
+        "Koreksi Tagging GPS",
+        "Geotag Foto Periksa",
+        "Waktu Foto Periksa",
+        "Foto Lokasi",
+        "Foto Hasil Pemeriksaan"
+    )
+
     fun parseCustomersCsv(csvText: String): Pair<List<Customer>, SheetDiagnostics> {
         val cleaned = csvText.removePrefix("\uFEFF").trim()
         if (cleaned.isEmpty()) {
             return emptyList<Customer>() to SheetDiagnostics()
         }
+        return BufferedReader(StringReader(cleaned)).use { reader ->
+            parseCustomersCsvStream(reader)
+        }
+    }
 
-        val delimiter = detectDelimiter(cleaned)
-        val rows = parseRows(cleaned, delimiter)
-        if (rows.size < 2) {
-            val headers = rows.firstOrNull()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
-            return emptyList<Customer>() to SheetDiagnostics(detectedHeaders = headers)
+    /**
+     * Streaming CSV parser optimized for 40k–100k+ customer datasets without allocating
+     * per-row HashMaps or loading multiple full-file string copies.
+     */
+    fun parseCustomersCsvStream(reader: BufferedReader): Pair<List<Customer>, SheetDiagnostics> {
+        val headerRow = readNextCsvRow(reader, null) ?: return emptyList<Customer>() to SheetDiagnostics()
+        val firstHeaderLine = headerRow.joinToString(",") { "\"$it\"" }
+        // Re-detect delimiter accurately from the raw header if semicolon-separated
+        val delimiter: Char = if (headerRow.size == 1 && headerRow[0].contains(';')) ';' else ','
+        val normalizedHeaderCols = if (delimiter == ';') {
+            parseRows(headerRow[0], ';').firstOrNull().orEmpty()
+        } else {
+            headerRow
         }
 
-        val headers = rows.first().map { it.trim() }
+        val headers = normalizedHeaderCols.mapIndexed { idx, h ->
+            val clean = if (idx == 0) h.removePrefix("\uFEFF") else h
+            clean.trim()
+        }
         val nonBlankHeaders = headers.filter { it.isNotBlank() }
-        val customers = mutableListOf<Customer>()
-        val usedIds = hashSetOf<String>()
+        if (nonBlankHeaders.isEmpty()) {
+            return emptyList<Customer>() to SheetDiagnostics()
+        }
 
-        for (rowIndex in 1 until rows.size) {
-            val row = rows[rowIndex]
-            if (row.all { it.isBlank() }) continue
-            val rowMap = linkedMapOf<String, String>()
-            for (colIndex in headers.indices) {
-                val header = headers[colIndex]
-                if (header.isBlank()) continue
-                val value = row.getOrNull(colIndex)?.trim().orEmpty()
-                rowMap[header] = value
+        val colKinds = Array(headers.size) { colIdx ->
+            classifyHeader(headers[colIdx])
+        }
+
+        val customers = ArrayList<Customer>(1024)
+        val usedIds = HashSet<String>(1024)
+        var rowNumber = 0
+
+        while (true) {
+            val row = readNextCsvRow(reader, delimiter) ?: break
+            rowNumber++
+            if (row.isEmpty() || row.all { it.isBlank() }) continue
+
+            val parsed = mapIndexedRowToCustomer(headers, colKinds, row, rowNumber) ?: continue
+            var uniqueId = parsed.id
+            if (!usedIds.add(uniqueId)) {
+                uniqueId = "${parsed.id}-r$rowNumber"
+                usedIds.add(uniqueId)
             }
-            val parsed = mapRowToCustomer(rowMap, rowIndex)
-            if (parsed != null) {
-                var uniqueId = parsed.id
-                if (!usedIds.add(uniqueId)) {
-                    uniqueId = "${parsed.id}-r$rowIndex"
-                    usedIds.add(uniqueId)
-                }
-                customers.add(if (uniqueId == parsed.id) parsed else parsed.copy(id = uniqueId))
-            }
+            customers.add(if (uniqueId == parsed.id) parsed else parsed.copy(id = uniqueId))
+        }
+
+        if (customers.isEmpty()) {
+            return emptyList<Customer>() to SheetDiagnostics(detectedHeaders = nonBlankHeaders)
         }
 
         val mappedCount = customers.count { it.hasValidCoordinates }
@@ -71,44 +157,122 @@ object CsvParser {
         )
     }
 
-    fun exportCustomersToCsv(customers: List<Customer>): String {
-        val sb = StringBuilder()
-        sb.appendLine(CANONICAL_HEADERS.joinToString(",") { escapeCsvCell(it) })
-        customers.forEachIndexed { index, c ->
-            val latStr = c.latitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
-            val lngStr = c.longitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
-            val cols = listOf(
-                c.no.ifBlank { (index + 1).toString() },
-                c.idPelanggan.ifBlank { c.id },
-                c.name,
-                c.address,
-                c.tarif,
-                c.daya,
-                c.gardu,
-                c.tiang,
-                latStr,
-                lngStr,
-                c.housePhotoUrl,
-                c.effectiveDlpdCategory,
-                c.subDlpd,
-                c.tanggalTerakhirDiperiksa,
-                c.notes
-            )
-            sb.appendLine(cols.joinToString(",") { escapeCsvCell(it) })
+    private fun readNextCsvRow(reader: BufferedReader, forcedDelimiter: Char?): List<String>? {
+        val firstCharInt = reader.read()
+        if (firstCharInt == -1) return null
+
+        val row = ArrayList<String>(28)
+        val field = StringBuilder(64)
+        var inQuotes = false
+        var detectedDelimiter = forcedDelimiter
+
+        var currentInt = firstCharInt
+        while (currentInt != -1) {
+            val c = currentInt.toChar()
+            if (inQuotes) {
+                if (c == '"') {
+                    reader.mark(2)
+                    val nextInt = reader.read()
+                    if (nextInt == '"'.code) {
+                        field.append('"')
+                    } else {
+                        inQuotes = false
+                        if (nextInt == -1) {
+                            break
+                        }
+                        currentInt = nextInt
+                        continue
+                    }
+                } else {
+                    field.append(c)
+                }
+            } else {
+                val activeDelim = detectedDelimiter ?: when (c) {
+                    ',' -> {
+                        detectedDelimiter = ','
+                        ','
+                    }
+                    ';' -> {
+                        detectedDelimiter = ';'
+                        ';'
+                    }
+                    else -> null
+                }
+                when {
+                    c == '"' -> inQuotes = true
+                    activeDelim != null && c == activeDelim -> {
+                        row.add(field.toString().trim())
+                        field.setLength(0)
+                    }
+                    c == '\r' -> {
+                        reader.mark(2)
+                        val nextInt = reader.read()
+                        if (nextInt != '\n'.code && nextInt != -1) {
+                            reader.reset()
+                        }
+                        break
+                    }
+                    c == '\n' -> {
+                        break
+                    }
+                    else -> field.append(c)
+                }
+            }
+            currentInt = reader.read()
         }
-        return sb.toString()
+        row.add(field.toString().trim())
+        return row
     }
 
-    internal fun escapeCsvCell(value: String): String {
-        val needsQuotes = value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r')
-        return if (needsQuotes) {
-            "\"${value.replace("\"", "\"\"")}\""
-        } else {
-            value
+    private fun classifyHeader(rawHeader: String): CsvColKind {
+        val key = rawHeader.trim().lowercase()
+            .replace("_", " ")
+            .replace("-", " ")
+            .replace(Regex("\\s+"), " ")
+        return when {
+            key.isBlank() -> CsvColKind.IGNORED
+            key in NO_KEYS -> CsvColKind.NO
+            key in IDPEL_KEYS -> CsvColKind.IDPEL
+            key in LEGACY_ID_KEYS -> CsvColKind.LEGACY_ID
+            key in NAME_KEYS -> CsvColKind.NAME
+            key in ADDRESS_KEYS -> CsvColKind.ADDRESS
+            key in TARIF_KEYS -> CsvColKind.TARIF
+            key in DAYA_KEYS -> CsvColKind.DAYA
+            key in GARDU_KEYS -> CsvColKind.GARDU
+            key in TIANG_KEYS -> CsvColKind.TIANG
+            key in PHONE_KEYS -> CsvColKind.PHONE
+            key in EMAIL_KEYS -> CsvColKind.EMAIL
+            key in KATEGORI_DLPD_KEYS -> CsvColKind.KATEGORI_DLPD
+            key in SUB_DLPD_KEYS -> CsvColKind.SUB_DLPD
+            key in TANGGAL_PERIKSA_KEYS -> CsvColKind.TANGGAL_PERIKSA
+            key in LEGACY_IGNORED_METER_KEYS -> CsvColKind.IGNORED
+            key in INTERNAL_IGNORED_KEYS -> CsvColKind.IGNORED
+            key in CATEGORY_KEYS -> CsvColKind.CATEGORY
+            key in LAT_KEYS -> CsvColKind.LAT
+            key in LNG_KEYS -> CsvColKind.LNG
+            key in COORD_KEYS -> CsvColKind.COORD
+            key in MAPS_KEYS -> CsvColKind.MAPS_URL
+            key in PHOTO_KEYS -> CsvColKind.PHOTO_URL
+            key in NOTES_KEYS -> CsvColKind.NOTES
+            key in INSPECTION_STATUS_KEYS -> CsvColKind.INSPECTION_STATUS
+            key in INSPECTION_REASON_KEYS -> CsvColKind.INSPECTION_REASON
+            key in INSPECTED_BY_KEYS -> CsvColKind.INSPECTED_BY
+            key in INSPECTED_AT_MS_KEYS -> CsvColKind.INSPECTED_AT_MS
+            key in INSPECTION_PHOTO_URL_KEYS -> CsvColKind.INSPECTION_PHOTO_URL
+            key in INSPECTION_PHOTO_TS_KEYS -> CsvColKind.INSPECTION_PHOTO_TS_MS
+            key in INSPECTION_PHOTO_LAT_KEYS -> CsvColKind.INSPECTION_PHOTO_LAT
+            key in INSPECTION_PHOTO_LNG_KEYS -> CsvColKind.INSPECTION_PHOTO_LNG
+            key in GPS_CORRECTED_KEYS -> CsvColKind.GPS_CORRECTED
+            else -> CsvColKind.EXTRA
         }
     }
 
-    fun mapRowToCustomer(rowMap: Map<String, String>, rowNumber: Int): Customer? {
+    private fun mapIndexedRowToCustomer(
+        headers: List<String>,
+        colKinds: Array<CsvColKind>,
+        row: List<String>,
+        rowNumber: Int
+    ): Customer? {
         var no = ""
         var idPelanggan = ""
         var legacyId = ""
@@ -130,37 +294,57 @@ object CsvParser {
         var mapsUrl = ""
         var housePhotoUrl = ""
         var notes = ""
-        val extraFields = linkedMapOf<String, String>()
+        var inspectionStatus = ""
+        var inspectionReason = ""
+        var inspectedBy = ""
+        var inspectedAtMs = 0L
+        var inspectionPhotoUrl = ""
+        var inspectionPhotoTimestampMs = 0L
+        var inspectionPhotoLat: Double? = null
+        var inspectionPhotoLng: Double? = null
+        var gpsCorrected = false
+        var extraFields: LinkedHashMap<String, String>? = null
 
-        for ((rawKey, value) in rowMap) {
-            val key = rawKey.trim().lowercase()
-                .replace("_", " ")
-                .replace("-", " ")
-                .replace(Regex("\\s+"), " ")
-            when {
-                key in NO_KEYS && no.isBlank() -> no = value
-                key in IDPEL_KEYS && idPelanggan.isBlank() -> idPelanggan = value
-                key in LEGACY_ID_KEYS && legacyId.isBlank() -> legacyId = value
-                key in NAME_KEYS && name.isBlank() -> name = value
-                key in ADDRESS_KEYS && address.isBlank() -> address = value
-                key in TARIF_KEYS && tarif.isBlank() -> tarif = value
-                key in DAYA_KEYS && daya.isBlank() -> daya = value
-                key in GARDU_KEYS && gardu.isBlank() -> gardu = value
-                key in TIANG_KEYS && tiang.isBlank() -> tiang = value
-                key in PHONE_KEYS && phone.isBlank() -> phone = value
-                key in EMAIL_KEYS && email.isBlank() -> email = value
-                key in KATEGORI_DLPD_KEYS && kategoriDlpd.isBlank() -> kategoriDlpd = value
-                key in SUB_DLPD_KEYS && subDlpd.isBlank() -> subDlpd = value
-                key in TANGGAL_PERIKSA_KEYS && tanggalTerakhirDiperiksa.isBlank() -> tanggalTerakhirDiperiksa = value
-                key in LEGACY_IGNORED_METER_KEYS -> Unit
-                key in CATEGORY_KEYS && category.isBlank() -> category = value
-                key in LAT_KEYS && latRaw.isNullOrBlank() -> latRaw = value
-                key in LNG_KEYS && lngRaw.isNullOrBlank() -> lngRaw = value
-                key in COORD_KEYS && geotagRaw.isNullOrBlank() -> geotagRaw = value
-                key in MAPS_KEYS && mapsUrl.isBlank() -> mapsUrl = value
-                key in PHOTO_KEYS && housePhotoUrl.isBlank() -> housePhotoUrl = value
-                key in NOTES_KEYS && notes.isBlank() -> notes = value
-                value.isNotBlank() -> extraFields[rawKey.trim()] = value
+        val limit = minOf(colKinds.size, row.size)
+        for (idx in 0 until limit) {
+            val value = row[idx]
+            if (value.isEmpty()) continue
+            when (colKinds[idx]) {
+                CsvColKind.NO -> if (no.isBlank()) no = value
+                CsvColKind.IDPEL -> if (idPelanggan.isBlank()) idPelanggan = value
+                CsvColKind.LEGACY_ID -> if (legacyId.isBlank()) legacyId = value
+                CsvColKind.NAME -> if (name.isBlank()) name = value
+                CsvColKind.ADDRESS -> if (address.isBlank()) address = value
+                CsvColKind.TARIF -> if (tarif.isBlank()) tarif = value
+                CsvColKind.DAYA -> if (daya.isBlank()) daya = value
+                CsvColKind.GARDU -> if (gardu.isBlank()) gardu = value
+                CsvColKind.TIANG -> if (tiang.isBlank()) tiang = value
+                CsvColKind.PHONE -> if (phone.isBlank()) phone = value
+                CsvColKind.EMAIL -> if (email.isBlank()) email = value
+                CsvColKind.KATEGORI_DLPD -> if (kategoriDlpd.isBlank()) kategoriDlpd = value
+                CsvColKind.SUB_DLPD -> if (subDlpd.isBlank()) subDlpd = value
+                CsvColKind.TANGGAL_PERIKSA -> if (tanggalTerakhirDiperiksa.isBlank()) tanggalTerakhirDiperiksa = value
+                CsvColKind.IGNORED -> Unit
+                CsvColKind.CATEGORY -> if (category.isBlank()) category = value
+                CsvColKind.LAT -> if (latRaw.isNullOrBlank()) latRaw = value
+                CsvColKind.LNG -> if (lngRaw.isNullOrBlank()) lngRaw = value
+                CsvColKind.COORD -> if (geotagRaw.isNullOrBlank()) geotagRaw = value
+                CsvColKind.MAPS_URL -> if (mapsUrl.isBlank()) mapsUrl = value
+                CsvColKind.PHOTO_URL -> if (housePhotoUrl.isBlank()) housePhotoUrl = value
+                CsvColKind.NOTES -> if (notes.isBlank()) notes = value
+                CsvColKind.INSPECTION_STATUS -> if (inspectionStatus.isBlank()) inspectionStatus = value
+                CsvColKind.INSPECTION_REASON -> if (inspectionReason.isBlank()) inspectionReason = value
+                CsvColKind.INSPECTED_BY -> if (inspectedBy.isBlank()) inspectedBy = value
+                CsvColKind.INSPECTED_AT_MS -> if (inspectedAtMs == 0L) inspectedAtMs = value.toLongOrNull() ?: 0L
+                CsvColKind.INSPECTION_PHOTO_URL -> if (inspectionPhotoUrl.isBlank()) inspectionPhotoUrl = value
+                CsvColKind.INSPECTION_PHOTO_TS_MS -> if (inspectionPhotoTimestampMs == 0L) inspectionPhotoTimestampMs = value.toLongOrNull() ?: 0L
+                CsvColKind.INSPECTION_PHOTO_LAT -> if (inspectionPhotoLat == null) inspectionPhotoLat = GoogleSheetUrlParser.parseCoordinate(value)
+                CsvColKind.INSPECTION_PHOTO_LNG -> if (inspectionPhotoLng == null) inspectionPhotoLng = GoogleSheetUrlParser.parseCoordinate(value)
+                CsvColKind.GPS_CORRECTED -> gpsCorrected = value == "1" || value.equals("true", ignoreCase = true)
+                CsvColKind.EXTRA -> {
+                    val map = extraFields ?: LinkedHashMap<String, String>(4).also { extraFields = it }
+                    map[headers[idx]] = value
+                }
             }
         }
 
@@ -199,8 +383,230 @@ object CsvParser {
             mapsUrl = mapsUrl,
             housePhotoUrl = housePhotoUrl,
             notes = notes,
-            extraFields = extraFields
+            extraFields = extraFields ?: emptyMap(),
+            inspectionStatus = inspectionStatus,
+            inspectionReason = inspectionReason,
+            inspectedBy = inspectedBy,
+            inspectedAtMs = inspectedAtMs,
+            inspectionPhotoUrl = inspectionPhotoUrl,
+            inspectionPhotoTimestampMs = inspectionPhotoTimestampMs,
+            inspectionPhotoLat = inspectionPhotoLat,
+            inspectionPhotoLng = inspectionPhotoLng,
+            gpsCorrected = gpsCorrected
         )
+    }
+
+    fun writeCustomersToCsv(customers: List<Customer>, writer: BufferedWriter) {
+        writer.write(CANONICAL_HEADERS.joinToString(",") { escapeCsvCell(it) })
+        writer.newLine()
+        customers.forEachIndexed { index, c ->
+            val latStr = c.latitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+            val lngStr = c.longitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+            val cols = listOf(
+                c.no.ifBlank { (index + 1).toString() },
+                c.idPelanggan.ifBlank { c.id },
+                c.name,
+                c.address,
+                c.tarif,
+                c.daya,
+                c.gardu,
+                c.tiang,
+                latStr,
+                lngStr,
+                c.housePhotoUrl,
+                c.effectiveDlpdCategory,
+                c.subDlpd,
+                c.tanggalTerakhirDiperiksa,
+                c.notes
+            )
+            writer.write(cols.joinToString(",") { escapeCsvCell(it) })
+            writer.newLine()
+        }
+        writer.flush()
+    }
+
+    fun exportCustomersToCsv(customers: List<Customer>): String {
+        val sb = StringBuilder()
+        sb.appendLine(CANONICAL_HEADERS.joinToString(",") { escapeCsvCell(it) })
+        customers.forEachIndexed { index, c ->
+            val latStr = c.latitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+            val lngStr = c.longitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+            val cols = listOf(
+                c.no.ifBlank { (index + 1).toString() },
+                c.idPelanggan.ifBlank { c.id },
+                c.name,
+                c.address,
+                c.tarif,
+                c.daya,
+                c.gardu,
+                c.tiang,
+                latStr,
+                lngStr,
+                c.housePhotoUrl,
+                c.effectiveDlpdCategory,
+                c.subDlpd,
+                c.tanggalTerakhirDiperiksa,
+                c.notes
+            )
+            sb.appendLine(cols.joinToString(",") { escapeCsvCell(it) })
+        }
+        return sb.toString()
+    }
+
+    fun exportInspectedCustomersToCsv(
+        customers: List<Customer>,
+        delimiter: Char = ',',
+        includeBom: Boolean = true
+    ): String {
+        val inspected = customers.filter { it.isToCompleted }
+        val sb = StringBuilder()
+        if (includeBom) sb.append('\uFEFF')
+        sb.appendLine(INSPECTED_EXPORT_HEADERS.joinToString(delimiter.toString()) { escapeCsvCell(it, delimiter) })
+        inspected.forEachIndexed { idx, c ->
+            val row = buildInspectedExportRow(idx + 1, c)
+            sb.appendLine(row.joinToString(delimiter.toString()) { escapeCsvCell(it, delimiter) })
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Generates an Excel-compatible SpreadsheetML (.xls) XML workbook containing
+     * a summary report + detailed inspected customer rows. Opens natively in Microsoft Excel,
+     * WPS Office, LibreOffice Calc, and Google Sheets.
+     */
+    fun exportInspectedCustomersToExcelXml(customers: List<Customer>): String {
+        val inspected = customers.filter { it.isToCompleted }
+        val sudahCount = inspected.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.SUDAH_PERIKSA }
+        val tidakKetemuCount = inspected.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.TIDAK_KETEMU }
+        val alasanLainCount = inspected.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.ALASAN_LAIN }
+        val gpsCorrectedCount = inspected.count { it.gpsCorrected }
+        val generatedAt = formatDateTime(System.currentTimeMillis())
+
+        val sb = StringBuilder(inspected.size * 512 + 2048)
+        sb.appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
+        sb.appendLine("""<?mso-application progid="Excel.Sheet"?>""")
+        sb.appendLine(
+            """<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">"""
+        )
+        sb.appendLine("""  <Styles>""")
+        sb.appendLine("""    <Style ss:ID="Title"><Font ss:Bold="1" ss:Size="13"/></Style>""")
+        sb.appendLine("""    <Style ss:ID="Header"><Font ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#0F766E" ss:Pattern="Solid"/></Style>""")
+        sb.appendLine("""    <Style ss:ID="SummaryLabel"><Font ss:Bold="1"/><Interior ss:Color="#F1F5F9" ss:Pattern="Solid"/></Style>""")
+        sb.appendLine("""  </Styles>""")
+
+        // Worksheet 1: Ringkasan Report
+        sb.appendLine("""  <Worksheet ss:Name="Ringkasan Report">""")
+        sb.appendLine("""    <Table>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="Title"><Data ss:Type="String">LAPORAN PELANGGAN SUDAH DIPERIKSA - P2TL ULP CICURUG</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell><Data ss:Type="String">Diekspor pada: ${escapeXml(generatedAt)}</Data></Cell></Row>""")
+        sb.appendLine("""      <Row/>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Total Seluruh Data TO</Data></Cell><Cell><Data ss:Type="Number">${customers.size}</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Total Sudah Diperiksa</Data></Cell><Cell><Data ss:Type="Number">${inspected.size}</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Belum Diperiksa</Data></Cell><Cell><Data ss:Type="Number">${(customers.size - inspected.size).coerceAtLeast(0)}</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Status: Sudah Periksa</Data></Cell><Cell><Data ss:Type="Number">$sudahCount</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Status: Tidak Ketemu</Data></Cell><Cell><Data ss:Type="Number">$tidakKetemuCount</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Status: Alasan Lain</Data></Cell><Cell><Data ss:Type="Number">$alasanLainCount</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Koreksi Tagging GPS</Data></Cell><Cell><Data ss:Type="Number">$gpsCorrectedCount</Data></Cell></Row>""")
+        sb.appendLine("""    </Table>""")
+        sb.appendLine("""  </Worksheet>""")
+
+        // Worksheet 2: Rincian Pelanggan Diperiksa
+        sb.appendLine("""  <Worksheet ss:Name="Pelanggan Diperiksa">""")
+        sb.appendLine("""    <Table>""")
+        sb.append("      <Row>")
+        INSPECTED_EXPORT_HEADERS.forEach { header ->
+            sb.append("""<Cell ss:StyleID="Header"><Data ss:Type="String">${escapeXml(header)}</Data></Cell>""")
+        }
+        sb.appendLine("</Row>")
+        inspected.forEachIndexed { idx, c ->
+            sb.append("      <Row>")
+            buildInspectedExportRow(idx + 1, c).forEach { cell ->
+                sb.append("""<Cell><Data ss:Type="String">${escapeXml(cell)}</Data></Cell>""")
+            }
+            sb.appendLine("</Row>")
+        }
+        sb.appendLine("""    </Table>""")
+        sb.appendLine("""  </Worksheet>""")
+        sb.appendLine("""</Workbook>""")
+        return sb.toString()
+    }
+
+    private fun buildInspectedExportRow(index: Int, c: Customer): List<String> {
+        val latStr = c.latitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+        val lngStr = c.longitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+        val photoGeo = if (c.inspectionPhotoLat != null && c.inspectionPhotoLng != null) {
+            String.format(Locale.US, "%.6f, %.6f", c.inspectionPhotoLat, c.inspectionPhotoLng)
+        } else {
+            ""
+        }
+        val photoStatus = when {
+            c.inspectionPhotoUrl.startsWith("data:image", ignoreCase = true) -> "Tersimpan (Foto Ter-stamp)"
+            else -> c.inspectionPhotoUrl
+        }
+        val housePhotoStatus = when {
+            c.housePhotoUrl.startsWith("data:image", ignoreCase = true) -> "Tersimpan (Foto Lokasi)"
+            else -> c.housePhotoUrl
+        }
+        return listOf(
+            index.toString(),
+            c.idPelanggan.ifBlank { c.id },
+            c.name,
+            c.address,
+            c.tarif,
+            c.daya,
+            c.gardu,
+            c.tiang,
+            c.effectiveDlpdCategory,
+            c.subDlpd,
+            c.resolvedInspectionStatus.label,
+            c.inspectionReason,
+            c.inspectedBy,
+            formatDateTime(c.inspectedAtMs),
+            c.tanggalTerakhirDiperiksa,
+            latStr,
+            lngStr,
+            if (c.gpsCorrected) "Ya (GPS Langsung)" else "Tidak",
+            photoGeo,
+            formatDateTime(c.inspectionPhotoTimestampMs),
+            housePhotoStatus,
+            photoStatus
+        )
+    }
+
+    private fun formatDateTime(epochMs: Long): String {
+        if (epochMs <= 0L) return ""
+        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(epochMs))
+    }
+
+    private fun escapeXml(value: String): String {
+        return buildString(value.length) {
+            for (ch in value) {
+                when (ch) {
+                    '&' -> append("&amp;")
+                    '<' -> append("&lt;")
+                    '>' -> append("&gt;")
+                    '"' -> append("&quot;")
+                    '\'' -> append("&apos;")
+                    else -> if (ch.code >= 0x20 || ch == '\t' || ch == '\n' || ch == '\r') append(ch)
+                }
+            }
+        }
+    }
+
+    internal fun escapeCsvCell(value: String, delimiter: Char = ','): String {
+        val needsQuotes = value.contains(delimiter) || value.contains('"') || value.contains('\n') || value.contains('\r')
+        return if (needsQuotes) {
+            "\"${value.replace("\"", "\"\"")}\""
+        } else {
+            value
+        }
+    }
+
+    fun mapRowToCustomer(rowMap: Map<String, String>, rowNumber: Int): Customer? {
+        val headers = rowMap.keys.toList()
+        val colKinds = Array(headers.size) { idx -> classifyHeader(headers[idx]) }
+        val row = headers.map { rowMap[it].orEmpty() }
+        return mapIndexedRowToCustomer(headers, colKinds, row, rowNumber)
     }
 
     private fun resolveCoordinates(
@@ -301,6 +707,7 @@ object CsvParser {
         "merekkwh", "merek kwh", "merk kwh", "merek meter", "merk meter",
         "nomorkwh", "nomor kwh", "no kwh", "no meter", "nomor meter", "id meter"
     )
+    private val INTERNAL_IGNORED_KEYS = setOf("updated at ms")
     private val KATEGORI_DLPD_KEYS = setOf("kategori dlpd", "dlpd", "kat dlpd", "jenis dlpd")
     private val SUB_DLPD_KEYS = setOf("sub dlpd", "subdlpd", "sub kategori dlpd")
     private val TANGGAL_PERIKSA_KEYS = setOf(
@@ -320,4 +727,13 @@ object CsvParser {
     private val MAPS_KEYS = setOf("maps", "maps url", "link maps", "google maps", "url maps", "map link", "lokasi maps")
     private val PHOTO_KEYS = setOf("foto lokasi", "foto rumah", "foto", "house photo", "photo", "photo url", "gambar", "gambar lokasi", "foto pelanggan")
     private val NOTES_KEYS = setOf("keterangan tambahan", "keterangan", "catatan", "notes", "note", "info", "deskripsi", "detail")
+    private val INSPECTION_STATUS_KEYS = setOf("inspection status", "status pemeriksaan", "status to")
+    private val INSPECTION_REASON_KEYS = setOf("inspection reason", "alasan pemeriksaan", "alasan")
+    private val INSPECTED_BY_KEYS = setOf("inspected by", "petugas pemeriksa", "pemeriksa")
+    private val INSPECTED_AT_MS_KEYS = setOf("inspected at ms", "waktu periksa ms")
+    private val INSPECTION_PHOTO_URL_KEYS = setOf("inspection photo url", "foto periksa", "foto hasil pemeriksaan")
+    private val INSPECTION_PHOTO_TS_KEYS = setOf("inspection photo timestamp ms")
+    private val INSPECTION_PHOTO_LAT_KEYS = setOf("inspection photo lat")
+    private val INSPECTION_PHOTO_LNG_KEYS = setOf("inspection photo lng")
+    private val GPS_CORRECTED_KEYS = setOf("gps corrected", "koreksi gps")
 }

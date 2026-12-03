@@ -39,11 +39,9 @@ import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AdminPanelSettings
-import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.HourglassTop
-import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.People
@@ -102,6 +100,7 @@ import com.example.model.Customer
 import com.example.ui.components.CustomerDetailBottomSheet
 import com.example.ui.components.CustomerFormDialog
 import com.example.ui.components.MarkToStatusDialog
+import com.example.ui.components.PhotoSourcePickerDialog
 import com.example.ui.components.SyncStatusDetailDialog
 import com.example.ui.components.TopBarSyncStatusIndicator
 import com.example.ui.components.UserAvatar
@@ -116,6 +115,7 @@ import com.example.ui.screens.PetaPelangganScreen
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.util.LocationAndIntentHelper
 import com.example.util.ToNotificationHelper
+import kotlinx.coroutines.launch
 
 private data class NavItem(
     val route: AppRoute,
@@ -168,6 +168,7 @@ private fun AuthenticatedPelangganShell(
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(uiState.snackbarMessage) {
@@ -196,9 +197,22 @@ private fun AuthenticatedPelangganShell(
     var showFormDialog by remember { mutableStateOf(false) }
     var editingCustomer by remember { mutableStateOf<Customer?>(null) }
     var showViewerAccountDialog by remember { mutableStateOf(false) }
+    var showViewerAvatarPickerDialog by remember { mutableStateOf(false) }
     var showNotificationsDialog by remember { mutableStateOf(false) }
     var showSyncStatusDialog by remember { mutableStateOf(false) }
     var hasRequestedNotificationPerm by remember { mutableStateOf(false) }
+
+    fun openInspectionEditor(customer: Customer) {
+        if (customer.isToCompleted && !uiState.isAdmin) {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar(
+                    "Hanya Admin yang dapat mengubah hasil pemeriksaan yang sudah selesai."
+                )
+            }
+        } else {
+            markStatusTargetCustomer = customer
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -320,7 +334,7 @@ private fun AuthenticatedPelangganShell(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "TOPCER v2.0 • ULP CICURUG",
+                                    text = "TOPCER v2.1 • Build 2026.12.02",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1
@@ -425,7 +439,7 @@ private fun AuthenticatedPelangganShell(
                         }
                         Spacer(modifier = Modifier.weight(1f))
                         Text(
-                            text = "app made\nby FPB",
+                            text = "P2TL_CICURUG\n@2026",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -447,9 +461,10 @@ private fun AuthenticatedPelangganShell(
                             onSelectStatusFilter = viewModel::selectStatusFilter,
                             onSelectCustomer = viewModel::selectCustomer,
                             onOpenCustomerDetail = { customer -> detailCustomer = customer },
-                            onMarkCustomerStatus = { customer -> markStatusTargetCustomer = customer },
+                            onMarkCustomerStatus = ::openInspectionEditor,
                             onRefreshSync = viewModel::refreshSync,
                             onRefreshLocation = viewModel::refreshUserLocation,
+                            onLiveLocationUpdate = viewModel::updateCurrentUserGpsLocation,
                             onClearMapFocus = viewModel::clearMapFocus,
                             onGoToDatabaseSetup = {
                                 if (uiState.isAdmin) navigateTopLevel(AppRoute.Database)
@@ -475,7 +490,7 @@ private fun AuthenticatedPelangganShell(
                                 viewModel.focusCustomerOnMap(customer)
                                 navigateTopLevel(AppRoute.Map)
                             },
-                            onMarkCustomerStatus = { customer -> markStatusTargetCustomer = customer },
+                            onMarkCustomerStatus = ::openInspectionEditor,
                             onRefreshSync = viewModel::refreshSync,
                             onRefreshLocation = viewModel::refreshUserLocation,
                             onAddCustomerClick = {
@@ -543,6 +558,7 @@ private fun AuthenticatedPelangganShell(
                                 onExportGoogleSheetToSql = viewModel::exportGoogleSheetLinkToSqlUri,
                                 onExportCsvFileToSql = viewModel::exportCsvUriToSqlUri,
                                 onExportAccountDb = viewModel::exportAccountDatabaseToUri,
+                                onExportInspectedCustomers = viewModel::exportInspectedCustomersToUri,
                                 onUpdateSqlConfig = { url, token, syncNow, onDone ->
                                     viewModel.updateSqlConfigAndSync(url, token, syncNow, onDone)
                                 },
@@ -604,32 +620,16 @@ private fun AuthenticatedPelangganShell(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    OutlinedButton(
+                        onClick = { showViewerAvatarPickerDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("viewer_change_avatar_button")
                     ) {
-                        OutlinedButton(
-                            onClick = viewerAvatarActions.captureFromCamera,
-                            modifier = Modifier
-                                .weight(1f)
-                                .minimumInteractiveComponentSize()
-                                .testTag("viewer_camera_avatar_button")
-                        ) {
-                            Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Kamera", maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = viewerAvatarActions.pickFromGallery,
-                            modifier = Modifier
-                                .weight(1f)
-                                .minimumInteractiveComponentSize()
-                                .testTag("viewer_change_avatar_button")
-                        ) {
-                            Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Galeri", maxLines = 1)
-                        }
+                        Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Ganti Foto Profil", maxLines = 1)
                     }
                 }
             },
@@ -652,6 +652,15 @@ private fun AuthenticatedPelangganShell(
                     Text("Tutup")
                 }
             }
+        )
+    }
+
+    if (showViewerAvatarPickerDialog) {
+        PhotoSourcePickerDialog(
+            title = "Ganti Foto Profil",
+            onDismiss = { showViewerAvatarPickerDialog = false },
+            onCamera = viewerAvatarActions.captureFromCamera,
+            onGallery = viewerAvatarActions.pickFromGallery
         )
     }
 
@@ -691,7 +700,17 @@ private fun AuthenticatedPelangganShell(
                 LocationAndIntentHelper.openWhatsApp(context, customer.phone, customer.name)
             },
             onMarkStatus = {
-                markStatusTargetCustomer = customer
+                openInspectionEditor(customer)
+            },
+            onCaptureLocationPhotoAfterInspection = { uri ->
+                viewModel.addCameraLocationPhotoAfterInspection(customer, uri) { updated ->
+                    detailCustomer = updated
+                }
+            },
+            onCorrectGpsTagging = { lat, lng ->
+                viewModel.correctCustomerGpsTagging(customer, lat, lng) { updated ->
+                    detailCustomer = updated
+                }
             },
             onEdit = {
                 if (uiState.isAdmin) {
@@ -714,16 +733,21 @@ private fun AuthenticatedPelangganShell(
         MarkToStatusDialog(
             customer = target,
             isSaving = uiState.isSavingMutation,
+            isAdmin = uiState.isAdmin,
+            deviceLocation = uiState.userLocation,
             onDismiss = {
                 if (!uiState.isSavingMutation) {
                     markStatusTargetCustomer = null
                 }
             },
-            onSubmit = { status, reason ->
-                viewModel.markCustomerInspectionStatus(
+            onSubmit = { status, reason, inspectionPhotoUri, saveAsLocationPhoto, correctedGpsLatLng ->
+                viewModel.submitCustomerInspection(
                     customer = target,
                     status = status,
-                    reason = reason
+                    reason = reason,
+                    inspectionPhotoUri = inspectionPhotoUri,
+                    saveAsLocationPhoto = saveAsLocationPhoto,
+                    correctedGpsLatLng = correctedGpsLatLng
                 ) { updated ->
                     markStatusTargetCustomer = null
                     if (detailCustomer?.id == updated.id) {
@@ -949,7 +973,7 @@ private fun OfflineNetworkBlockerScreen(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "TOPCER v2.0 adalah aplikasi online penuh. Hubungkan perangkat ke Wi-Fi atau data seluler untuk mengakses peta, chat, serta Database Online & SQL.",
+                    text = "TOPCER v2.1 adalah aplikasi online penuh. Hubungkan perangkat ke Wi-Fi atau data seluler untuk mengakses peta, chat, serta Database Online & SQL.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
@@ -987,7 +1011,7 @@ private fun AppFooterCreditBar(modifier: Modifier = Modifier) {
         Column(modifier = Modifier.fillMaxWidth()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
             Text(
-                text = "app made by FPB",
+                text = "P2TL_CICURUG @2026",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

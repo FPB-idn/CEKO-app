@@ -20,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,6 +41,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Notes
+import androidx.compose.material.icons.rounded.AccessTime
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AddLocationAlt
 import androidx.compose.material.icons.rounded.Assignment
@@ -53,14 +56,18 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditLocationAlt
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
@@ -74,6 +81,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -93,7 +101,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -114,10 +124,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.data.gsheet.GoogleSheetUrlParser
 import com.example.model.Customer
@@ -131,10 +144,12 @@ import com.example.ui.theme.StatusVipColor
 import com.example.ui.theme.WhatsAppGreen
 import com.example.util.ImageStorageHelper
 import com.example.util.LocationAndIntentHelper
+import com.example.util.PreviewCandidate
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 data class CategoryVisualStyle(
     val accent: Color,
@@ -362,36 +377,124 @@ fun HousePhotoPreviewBox(
     showZoomHint: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
-    val (resolvedUrl, isAutoMaps) = remember(housePhotoUrl, customer?.latitude, customer?.longitude) {
-        if (customer != null && housePhotoUrl.isBlank()) {
-            LocationAndIntentHelper.resolveEffectiveLocationPhoto(customer)
+    val context = LocalContext.current
+    val candidates = remember(customer?.id, housePhotoUrl, customer?.latitude, customer?.longitude) {
+        if (customer != null) {
+            LocationAndIntentHelper.buildLocationPreviewCandidates(customer)
+        } else if (housePhotoUrl.isNotBlank()) {
+            listOf(
+                PreviewCandidate(
+                    url = housePhotoUrl,
+                    isAutoMap = false,
+                    label = "Foto Lokasi",
+                    showPinOverlay = false
+                )
+            )
         } else {
-            housePhotoUrl to false
+            emptyList()
         }
     }
-    val model = remember(resolvedUrl) {
-        ImageStorageHelper.resolveDisplayImageModel(resolvedUrl)
+    var candidateIdx by remember(customer?.id, housePhotoUrl, customer?.latitude, customer?.longitude) {
+        mutableIntStateOf(0)
     }
+    val activeCandidate = candidates.getOrNull(candidateIdx)
+    val model = remember(activeCandidate?.url) {
+        activeCandidate?.url?.let { ImageStorageHelper.resolveDisplayImageModel(it) }
+    }
+    val imageRequest = remember(model, context) {
+        model?.let { resolvedModel ->
+            ImageRequest.Builder(context)
+                .data(resolvedModel)
+                .apply {
+                    if (resolvedModel is String && resolvedModel.startsWith("http", ignoreCase = true)) {
+                        addHeader("User-Agent", "TOPCER-P2TL-Cicurug/2.1 (Android)")
+                    }
+                }
+                .crossfade(true)
+                .build()
+        }
+    }
+
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = modifier.let { m ->
-            if (onClick != null && model != null) m.clickable(onClick = onClick) else m
+            if (onClick != null && imageRequest != null) m.clickable(onClick = onClick) else m
         }
     ) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            if (model != null) {
-                AsyncImage(
-                    model = model,
+        BoxWithConstraints(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            val boxWidthPx = constraints.maxWidth
+            val boxHeightPx = constraints.maxHeight
+            if (imageRequest != null && activeCandidate != null) {
+                SubcomposeAsyncImage(
+                    model = imageRequest,
                     contentDescription = "Foto lokasi $customerName",
                     contentScale = ContentScale.Crop,
+                    loading = {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    },
+                    error = {
+                        if (candidateIdx + 1 < candidates.size) {
+                            LaunchedEffect(candidateIdx) {
+                                candidateIdx += 1
+                            }
+                        } else {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Map,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = if (customer?.hasValidCoordinates == true) customer.geotagString else "Foto Gagal Dimuat",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
-                if (isAutoMaps) {
+
+                if (activeCandidate.showPinOverlay && boxWidthPx > 0 && boxHeightPx > 0) {
+                    val pinX = (activeCandidate.pinNormX * boxWidthPx).roundToInt()
+                    val pinY = (activeCandidate.pinNormY * boxHeightPx).roundToInt()
+                    Icon(
+                        imageVector = Icons.Rounded.LocationOn,
+                        contentDescription = null,
+                        tint = Color(0xFFDC2626),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .offset { IntOffset(pinX - 24, pinY - 40) }
+                            .size(28.dp)
+                    )
+                }
+
+                if (activeCandidate.isAutoMap) {
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = Color.Black.copy(alpha = 0.62f),
+                        color = Color.Black.copy(alpha = 0.66f),
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(6.dp)
@@ -408,7 +511,7 @@ fun HousePhotoPreviewBox(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Google Maps",
+                                text = activeCandidate.label,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White
                             )
@@ -418,7 +521,7 @@ fun HousePhotoPreviewBox(
                 if (showZoomHint) {
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = Color.Black.copy(alpha = 0.55f),
+                        color = Color.Black.copy(alpha = 0.58f),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .padding(8.dp)
@@ -664,10 +767,23 @@ fun CustomerCard(
     onCall: () -> Unit,
     onWhatsApp: () -> Unit,
     onMarkStatus: (() -> Unit)? = null,
+    isAdmin: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val dlpdCategory = customer.effectiveDlpdCategory
+    val canEditInspection = !customer.isToCompleted || isAdmin
+    val headerTitle = if (customer.idPelanggan.isNotBlank()) {
+        "${customer.idPelanggan} - ${customer.name}"
+    } else {
+        customer.name
+    }
+    val dlpdSummary = buildString {
+        append("DLPD: $dlpdCategory")
+        if (customer.subDlpd.isNotBlank()) {
+            append(" - ${customer.subDlpd}")
+        }
+    }
 
     Card(
         modifier = modifier
@@ -687,34 +803,28 @@ fun CustomerCard(
                 CustomerAvatar(name = customer.name, category = dlpdCategory)
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Text(
+                        text = headerTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = dlpdSummary,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (customer.tarifDayaSummary.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = customer.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        CategoryBadge(dlpdCategory)
-                    }
-                    if (customer.idPelanggan.isNotBlank() || customer.tarifDayaSummary.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(3.dp))
-                        val idLine = buildString {
-                            if (customer.idPelanggan.isNotBlank()) {
-                                append("IDPEL: ${customer.idPelanggan}")
-                            }
-                            if (customer.tarifDayaSummary.isNotBlank()) {
-                                if (isNotEmpty()) append(" • ")
-                                append(customer.tarifDayaSummary)
-                            }
-                        }
-                        Text(
-                            text = idLine,
-                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                            color = MaterialTheme.colorScheme.primary,
+                            text = customer.tarifDayaSummary,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -752,6 +862,26 @@ fun CustomerCard(
                 }
             }
 
+            if (customer.isToCompleted) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFF16A34A).copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, Color(0xFF16A34A).copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("card_epm_notice_${customer.id}")
+                ) {
+                    Text(
+                        text = "PASTIKAN SUDAH DIPERIKSA & SUDAH ENTRI EPM",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF15803D),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
             Spacer(modifier = Modifier.height(10.dp))
 
             FlowRow(
@@ -767,9 +897,6 @@ fun CustomerCard(
                 }
                 if (customer.garduTiangSummary.isNotBlank()) {
                     InfoPillChip(text = customer.garduTiangSummary)
-                }
-                if (customer.subDlpd.isNotBlank()) {
-                    InfoPillChip(text = "Sub DLPD: ${customer.subDlpd}")
                 }
                 if (customer.tanggalTerakhirDiperiksa.isNotBlank()) {
                     InfoPillChip(text = "Periksa: ${customer.tanggalTerakhirDiperiksa}")
@@ -814,37 +941,67 @@ fun CustomerCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     if (onMarkStatus != null) {
-                        FilledTonalButton(
-                            onClick = onMarkStatus,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = if (customer.isToCompleted) {
-                                    Color(0xFF16A34A).copy(alpha = 0.14f)
-                                } else {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                },
-                                contentColor = if (customer.isToCompleted) {
-                                    Color(0xFF15803D)
-                                } else {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
+                        if (canEditInspection) {
+                            FilledTonalButton(
+                                onClick = onMarkStatus,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = if (customer.isToCompleted) {
+                                        Color(0xFF16A34A).copy(alpha = 0.14f)
+                                    } else {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    },
+                                    contentColor = if (customer.isToCompleted) {
+                                        Color(0xFF15803D)
+                                    } else {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("card_mark_to_button_${customer.id}")
+                            ) {
+                                Icon(
+                                    imageVector = if (customer.isToCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.TaskAlt,
+                                    contentDescription = "Tandai status TO",
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (customer.isToCompleted) "Ubah" else "Tandai TO",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.testTag("card_locked_to_pill_${customer.id}")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = "Hanya Admin yang dapat mengubah",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Terkunci",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
-                            ),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("card_mark_to_button_${customer.id}")
-                        ) {
-                            Icon(
-                                imageVector = if (customer.isToCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.TaskAlt,
-                                contentDescription = "Tandai status TO",
-                                modifier = Modifier.size(17.dp)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = if (customer.isToCompleted) "Status" else "Tandai TO",
-                                style = MaterialTheme.typography.labelMedium
-                            )
+                            }
                         }
                     }
                     if (customer.hasValidCoordinates) {
@@ -967,16 +1124,48 @@ fun CustomerDetailBottomSheet(
     onCall: () -> Unit,
     onWhatsApp: () -> Unit,
     onMarkStatus: () -> Unit,
+    onCaptureLocationPhotoAfterInspection: (Uri) -> Unit = {},
+    onCorrectGpsTagging: (Double, Double) -> Unit = { _, _ -> },
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var showZoomPhoto by remember { mutableStateOf(false) }
+    var zoomPhotoUrl by remember { mutableStateOf<String?>(null) }
+    var zoomPhotoTitle by remember { mutableStateOf("") }
+    var isFetchingCorrectGps by remember { mutableStateOf(false) }
+    var pendingGpsCorrection by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+
     val dlpdCategory = customer.effectiveDlpdCategory
     val (effectivePhotoUrl, _) = remember(customer.housePhotoUrl, customer.latitude, customer.longitude) {
         LocationAndIntentHelper.resolveEffectiveLocationPhoto(customer)
+    }
+
+    val cameraLocationActions = rememberPhotoPickerActions(cameraPrefix = "lokasi_periksa") { uri ->
+        onCaptureLocationPhotoAfterInspection(uri)
+    }
+
+    val gpsCorrectionPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val granted = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            scope.launch {
+                isFetchingCorrectGps = true
+                val loc = LocationAndIntentHelper.fetchCurrentLocation(context)
+                isFetchingCorrectGps = false
+                if (loc != null) {
+                    pendingGpsCorrection = loc
+                } else {
+                    Toast.makeText(context, "Lokasi GPS perangkat belum tersedia.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else {
+            Toast.makeText(context, "Izin lokasi GPS diperlukan untuk koreksi tagging.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     ModalBottomSheet(
@@ -988,9 +1177,22 @@ fun CustomerDetailBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp)
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // 1. Clean Identity Header (IDPEL - NAMA PELANGGAN -> DLPD - Sub DLPD)
+            val detailHeaderTitle = if (customer.idPelanggan.isNotBlank()) {
+                "${customer.idPelanggan} - ${customer.name}"
+            } else {
+                customer.name
+            }
+            val detailDlpdSummary = buildString {
+                append("DLPD: $dlpdCategory")
+                if (customer.subDlpd.isNotBlank()) {
+                    append(" - ${customer.subDlpd}")
+                }
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
@@ -998,70 +1200,29 @@ fun CustomerDetailBottomSheet(
                 CustomerAvatar(
                     name = customer.name,
                     category = dlpdCategory,
-                    size = 56.dp
+                    size = 54.dp
                 )
-                Spacer(modifier = Modifier.width(14.dp))
+                Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = customer.name,
-                        style = MaterialTheme.typography.headlineSmall
+                        text = detailHeaderTitle,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
                     )
-                    if (customer.idPelanggan.isNotBlank() || customer.no.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = detailDlpdSummary,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (customer.no.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = listOfNotNull(
-                                customer.no.takeIf { it.isNotBlank() }?.let { "No. $it" },
-                                customer.idPelanggan.takeIf { it.isNotBlank() }?.let { "IDPEL: $it" }
-                            ).joinToString(" • "),
-                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                            color = MaterialTheme.colorScheme.primary
+                            text = "No. Urut: ${customer.no}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        CategoryBadge(dlpdCategory)
-                        if (customer.tarifDayaSummary.isNotBlank()) {
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.primaryContainer
-                            ) {
-                                Text(
-                                    text = customer.tarifDayaSummary,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                        if (distanceKm != null) {
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.surfaceVariant
-                            ) {
-                                Text(
-                                    text = "${LocationAndIntentHelper.formatDistance(distanceKm)} dari Anda",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                        if (customer.isGeocoded) {
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.tertiaryContainer
-                            ) {
-                                Text(
-                                    text = "Geocoded",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
                     }
                 }
                 IconButton(
@@ -1072,77 +1233,152 @@ fun CustomerDetailBottomSheet(
                 }
             }
 
-            // Location Photo Banner (Custom or Online Google Maps Photo + Street View)
-            Spacer(modifier = Modifier.height(16.dp))
-            if (effectivePhotoUrl.isNotBlank()) {
-                HousePhotoPreviewBox(
-                    housePhotoUrl = customer.housePhotoUrl,
-                    customerName = customer.name,
-                    customer = customer,
-                    showZoomHint = true,
-                    onClick = { showZoomPhoto = true },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(180.dp)
-                )
-            } else {
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                CategoryBadge(dlpdCategory)
+                if (customer.tarifDayaSummary.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(
-                                imageVector = Icons.Rounded.Home,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Koordinat atau foto lokasi Google Maps belum tersedia.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        Text(
+                            text = customer.tarifDayaSummary,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                if (distanceKm != null) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = "${LocationAndIntentHelper.formatDistance(distanceKm)} dari Anda",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                if (customer.gpsCorrected) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xFF0EA5E9).copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = "Tagging GPS Dikoreksi",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF0369A1),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // 2. Location Photo & Street View Card
+            Card(
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Foto Lokasi & Pratinjau Peta",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (effectivePhotoUrl.isNotBlank()) {
+                        HousePhotoPreviewBox(
+                            housePhotoUrl = customer.housePhotoUrl,
+                            customerName = customer.name,
+                            customer = customer,
+                            showZoomHint = true,
+                            onClick = {
+                                zoomPhotoUrl = effectivePhotoUrl
+                                zoomPhotoTitle = "Foto Lokasi • ${customer.name}"
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(185.dp)
+                        )
+                    } else {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Home,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Koordinat atau foto lokasi belum tersedia.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
-                        if (isAdmin) {
-                            TextButton(onClick = onEdit) {
-                                Text("Isi Data")
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (customer.hasValidCoordinates || customer.mapsUrl.isNotBlank() || customer.address.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = { LocationAndIntentHelper.openGoogleMapsStreetView(context, customer) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("detail_streetview_button")
+                            ) {
+                                Icon(Icons.Rounded.Streetview, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Street View", maxLines = 1)
+                            }
+                        }
+                        if (customer.isToCompleted) {
+                            FilledTonalButton(
+                                onClick = cameraLocationActions.captureFromCamera,
+                                enabled = !isSaving,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("detail_camera_location_photo_button")
+                            ) {
+                                Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Foto Lokasi (Kamera)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
                 }
             }
 
-            if (customer.hasValidCoordinates || customer.mapsUrl.isNotBlank() || customer.address.isNotBlank()) {
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = { LocationAndIntentHelper.openGoogleMapsStreetView(context, customer) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("detail_streetview_button")
-                ) {
-                    Icon(Icons.Rounded.Streetview, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Buka Street View & Foto Google Maps")
-                }
-            }
-
-            // Status Pengerjaan TO Card (Available to All Users)
-            Spacer(modifier = Modifier.height(12.dp))
-            Surface(
+            // 3. Inspection Status, Geotagged Inspection Photo & Post-Inspection GPS Correction Card
+            Card(
                 shape = MaterialTheme.shapes.medium,
-                color = if (customer.isToCompleted) {
-                    Color(0xFF16A34A).copy(alpha = 0.09f)
-                } else {
-                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f)
-                },
+                colors = CardDefaults.cardColors(
+                    containerColor = if (customer.isToCompleted) {
+                        Color(0xFF16A34A).copy(alpha = 0.08f)
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)
+                    }
+                ),
                 border = BorderStroke(
                     1.dp,
                     if (customer.isToCompleted) Color(0xFF16A34A).copy(alpha = 0.45f)
@@ -1150,50 +1386,217 @@ fun CustomerDetailBottomSheet(
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        InspectionStatusBadge(status = customer.resolvedInspectionStatus)
-                        if (customer.inspectionReason.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(4.dp))
+                    val canEditInspection = !customer.isToCompleted || isAdmin
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Alasan: ${customer.inspectionReason}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (customer.inspectedBy.isNotBlank()) {
-                            Text(
-                                text = "Petugas: ${customer.inspectedBy}",
-                                style = MaterialTheme.typography.labelSmall,
+                                text = "Status Pemeriksaan TO",
+                                style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            InspectionStatusBadge(status = customer.resolvedInspectionStatus)
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        if (canEditInspection) {
+                            Button(
+                                onClick = onMarkStatus,
+                                enabled = !isSaving,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("detail_mark_to_button")
+                            ) {
+                                Icon(Icons.Rounded.TaskAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(if (customer.isToCompleted) "Ubah Status" else "Periksa TO")
+                            }
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.testTag("detail_locked_to_pill")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Terkunci (Admin)",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Button(
-                        onClick = onMarkStatus,
-                        enabled = !isSaving,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("detail_mark_to_button")
-                    ) {
-                        Icon(Icons.Rounded.TaskAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(if (customer.isToCompleted) "Ubah" else "Tandai TO")
+
+                    if (customer.isToCompleted) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF16A34A).copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, Color(0xFF16A34A).copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("detail_epm_notice")
+                        ) {
+                            Text(
+                                text = "PASTIKAN SUDAH DIPERIKSA & SUDAH ENTRI EPM",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF15803D),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (customer.inspectedBy.isNotBlank()) {
+                                Text(
+                                    text = "Petugas: ${customer.inspectedBy}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            if (customer.inspectedAtMs > 0L) {
+                                Text(
+                                    text = "Waktu Periksa: ${LocationAndIntentHelper.formatTimestamp(customer.inspectedAtMs)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (customer.inspectionReason.isNotBlank()) {
+                                Text(
+                                    text = "Catatan/Hasil: ${customer.inspectionReason}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+
+                        if (customer.inspectionPhotoUrl.isNotBlank()) {
+                            val inspModel = remember(customer.inspectionPhotoUrl) {
+                                ImageStorageHelper.resolveDisplayImageModel(customer.inspectionPhotoUrl)
+                            }
+                            if (inspModel != null) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            zoomPhotoUrl = customer.inspectionPhotoUrl
+                                            zoomPhotoTitle = "Foto Hasil Periksa • ${customer.name}"
+                                        }
+                                        .testTag("detail_inspection_photo_preview")
+                                ) {
+                                    Column {
+                                        AsyncImage(
+                                            model = inspModel,
+                                            contentDescription = "Foto hasil pemeriksaan ${customer.name}",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(155.dp)
+                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(MaterialTheme.colorScheme.surface)
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = buildString {
+                                                    append("Foto Hasil Periksa")
+                                                    if (customer.inspectionPhotoLat != null && customer.inspectionPhotoLng != null) {
+                                                        append(
+                                                            String.format(
+                                                                Locale.US,
+                                                                " • %.5f, %.5f",
+                                                                customer.inspectionPhotoLat,
+                                                                customer.inspectionPhotoLng
+                                                            )
+                                                        )
+                                                    }
+                                                },
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.ZoomIn,
+                                                contentDescription = "Perbesar foto pemeriksaan",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Koreksi Tagging GPS (Available after inspection)
+                        OutlinedButton(
+                            onClick = {
+                                if (LocationAndIntentHelper.hasLocationPermission(context)) {
+                                    scope.launch {
+                                        isFetchingCorrectGps = true
+                                        val loc = LocationAndIntentHelper.fetchCurrentLocation(context)
+                                        isFetchingCorrectGps = false
+                                        if (loc != null) {
+                                            pendingGpsCorrection = loc
+                                        } else {
+                                            Toast.makeText(context, "Lokasi GPS belum tersedia.", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                } else {
+                                    gpsCorrectionPermissionLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.ACCESS_FINE_LOCATION,
+                                            Manifest.permission.ACCESS_COARSE_LOCATION
+                                        )
+                                    )
+                                }
+                            },
+                            enabled = !isSaving && !isFetchingCorrectGps,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("detail_correct_gps_button")
+                        ) {
+                            if (isFetchingCorrectGps) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Membaca GPS Lokasi Langsung…")
+                            } else {
+                                Icon(Icons.Rounded.GpsFixed, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Koreksi Tagging GPS (Lokasi Langsung)")
+                            }
+                        }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // Primary Action Grid
+            // 4. Primary Navigation & Communication Actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1225,7 +1628,6 @@ fun CustomerDetailBottomSheet(
             }
 
             if (customer.phone.isNotBlank()) {
-                Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1259,123 +1661,149 @@ fun CustomerDetailBottomSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Spacer(modifier = Modifier.height(14.dp))
+            // 5. Tidy Grouped Customer & Network Details Card
+            Card(
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    Text(
+                        text = "Informasi Pelanggan & Jaringan",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
 
-            // Structured Customer & Technical Info
-            if (customer.idPelanggan.isNotBlank()) {
-                DetailInfoRow(
-                    icon = Icons.Rounded.QrCode,
-                    label = "IDPELANGGAN",
-                    value = customer.idPelanggan,
-                    isMono = true,
-                    onCopy = {
-                        LocationAndIntentHelper.copyToClipboard(context, "IDPELANGGAN", customer.idPelanggan)
+                    if (customer.idPelanggan.isNotBlank()) {
+                        DetailInfoRow(
+                            icon = Icons.Rounded.QrCode,
+                            label = "IDPELANGGAN",
+                            value = customer.idPelanggan,
+                            isMono = true,
+                            onCopy = {
+                                LocationAndIntentHelper.copyToClipboard(context, "IDPELANGGAN", customer.idPelanggan)
+                            }
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     }
-                )
-            }
 
-            DetailInfoRow(
-                icon = Icons.Rounded.LocationOn,
-                label = "Alamat",
-                value = customer.address.ifBlank { "Belum tercantum di database" }
-            )
+                    DetailInfoRow(
+                        icon = Icons.Rounded.LocationOn,
+                        label = "Alamat",
+                        value = customer.address.ifBlank { "Belum tercantum di database" }
+                    )
 
-            if (customer.tarifDayaSummary.isNotBlank() || customer.garduTiangSummary.isNotBlank()) {
-                DetailInfoRow(
-                    icon = Icons.Rounded.Bolt,
-                    label = "Tarif, Daya, Gardu & Tiang",
-                    value = listOfNotNull(
-                        customer.tarif.takeIf { it.isNotBlank() }?.let { "Tarif: $it" },
-                        customer.formattedDaya.takeIf { it.isNotBlank() }?.let { "Daya: $it" },
-                        customer.gardu.takeIf { it.isNotBlank() }?.let { "Gardu: $it" },
-                        customer.tiang.takeIf { it.isNotBlank() }?.let { "Tiang: $it" }
-                    ).joinToString(" • ")
-                )
-            }
+                    if (customer.tarifDayaSummary.isNotBlank() || customer.garduTiangSummary.isNotBlank()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        DetailInfoRow(
+                            icon = Icons.Rounded.Bolt,
+                            label = "Tarif, Daya, Gardu & Tiang",
+                            value = listOfNotNull(
+                                customer.tarif.takeIf { it.isNotBlank() }?.let { "Tarif: $it" },
+                                customer.formattedDaya.takeIf { it.isNotBlank() }?.let { "Daya: $it" },
+                                customer.gardu.takeIf { it.isNotBlank() }?.let { "Gardu: $it" },
+                                customer.tiang.takeIf { it.isNotBlank() }?.let { "Tiang: $it" }
+                            ).joinToString(" • ")
+                        )
+                    }
 
-            DetailInfoRow(
-                icon = Icons.Rounded.Assignment,
-                label = "Kategori DLPD & Sub DLPD",
-                value = buildString {
-                    append(dlpdCategory)
-                    if (customer.subDlpd.isNotBlank()) append(" — ${customer.subDlpd}")
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    DetailInfoRow(
+                        icon = Icons.Rounded.Assignment,
+                        label = "Kategori DLPD & Sub DLPD",
+                        value = buildString {
+                            append(dlpdCategory)
+                            if (customer.subDlpd.isNotBlank()) append(" — ${customer.subDlpd}")
+                        }
+                    )
+
+                    if (customer.tanggalTerakhirDiperiksa.isNotBlank()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        DetailInfoRow(
+                            icon = Icons.Rounded.CalendarToday,
+                            label = "Tanggal Terakhir Diperiksa",
+                            value = customer.tanggalTerakhirDiperiksa,
+                            isMono = true
+                        )
+                    }
+
+                    if (customer.hasValidCoordinates) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        DetailInfoRow(
+                            icon = Icons.Rounded.MyLocation,
+                            label = if (customer.gpsCorrected) "Geotagging GPS (Dikoreksi)" else "Geotagging (Lat, Lng)",
+                            value = "${customer.geotagString}\n${customer.geotagDmsString}",
+                            isMono = true,
+                            onCopy = {
+                                LocationAndIntentHelper.copyToClipboard(context, "Geotag", customer.geotagString)
+                            }
+                        )
+                    }
+
+                    if (customer.notes.isNotBlank()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        DetailInfoRow(
+                            icon = Icons.AutoMirrored.Rounded.Notes,
+                            label = "Keterangan Tambahan",
+                            value = customer.notes
+                        )
+                    }
+
+                    if (customer.phone.isNotBlank()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        DetailInfoRow(
+                            icon = Icons.Rounded.Call,
+                            label = "Telepon / WhatsApp",
+                            value = customer.phone,
+                            isMono = true,
+                            onCopy = {
+                                LocationAndIntentHelper.copyToClipboard(context, "Nomor Telepon", customer.phone)
+                            }
+                        )
+                    }
+
+                    if (customer.email.isNotBlank()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        DetailInfoRow(
+                            icon = Icons.Rounded.Email,
+                            label = "Email",
+                            value = customer.email,
+                            onCopy = {
+                                LocationAndIntentHelper.copyToClipboard(context, "Email", customer.email)
+                            }
+                        )
+                    }
                 }
-            )
-
-            if (customer.tanggalTerakhirDiperiksa.isNotBlank()) {
-                DetailInfoRow(
-                    icon = Icons.Rounded.CalendarToday,
-                    label = "Tanggal Terakhir Diperiksa",
-                    value = customer.tanggalTerakhirDiperiksa,
-                    isMono = true
-                )
             }
 
-            if (customer.hasValidCoordinates) {
-                DetailInfoRow(
-                    icon = Icons.Rounded.MyLocation,
-                    label = "Geotagging (Latitude, Longitude)",
-                    value = "${customer.geotagString}\n${customer.geotagDmsString}",
-                    isMono = true,
-                    onCopy = {
-                        LocationAndIntentHelper.copyToClipboard(context, "Geotag", customer.geotagString)
-                    }
-                )
+            val visibleExtras = remember(customer.extraFields) {
+                customer.extraFields.filterKeys { k ->
+                    val norm = k.trim().lowercase()
+                    norm != "updated_at_ms" && norm != "created_at_ms"
+                }
             }
-
-            if (customer.notes.isNotBlank()) {
-                DetailInfoRow(
-                    icon = Icons.AutoMirrored.Rounded.Notes,
-                    label = "Keterangan Tambahan",
-                    value = customer.notes
-                )
-            }
-
-            if (customer.phone.isNotBlank()) {
-                DetailInfoRow(
-                    icon = Icons.Rounded.Call,
-                    label = "Telepon / WhatsApp",
-                    value = customer.phone,
-                    isMono = true,
-                    onCopy = {
-                        LocationAndIntentHelper.copyToClipboard(context, "Nomor Telepon", customer.phone)
-                    }
-                )
-            }
-
-            if (customer.email.isNotBlank()) {
-                DetailInfoRow(
-                    icon = Icons.Rounded.Email,
-                    label = "Email",
-                    value = customer.email,
-                    onCopy = {
-                        LocationAndIntentHelper.copyToClipboard(context, "Email", customer.email)
-                    }
-                )
-            }
-
-            if (customer.extraFields.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(12.dp))
+            if (visibleExtras.isNotEmpty()) {
                 Surface(
                     shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text(
-                            text = "Kolom Tambahan dari Sheet",
+                            text = "Data Tambahan Pelanggan",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        customer.extraFields.forEach { (key, value) ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        visibleExtras.forEach { (key, value) ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 4.dp),
+                                    .padding(vertical = 3.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
@@ -1397,7 +1825,6 @@ fun CustomerDetailBottomSheet(
             }
 
             if (isAdmin) {
-                Spacer(modifier = Modifier.height(20.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1435,11 +1862,55 @@ fun CustomerDetailBottomSheet(
         }
     }
 
-    if (showZoomPhoto && effectivePhotoUrl.isNotBlank()) {
+    zoomPhotoUrl?.let { url ->
         FullScreenPhotoDialog(
-            imagePathOrUrl = effectivePhotoUrl,
-            title = "Foto Lokasi • ${customer.name}",
-            onDismiss = { showZoomPhoto = false }
+            imagePathOrUrl = url,
+            title = zoomPhotoTitle.ifBlank { "Foto • ${customer.name}" },
+            onDismiss = { zoomPhotoUrl = null }
+        )
+    }
+
+    pendingGpsCorrection?.let { (newLat, newLng) ->
+        AlertDialog(
+            onDismissRequest = { pendingGpsCorrection = null },
+            title = { Text("Konfirmasi Koreksi Tagging GPS") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Perbarui koordinat titik lokasi ${customer.name} dengan GPS perangkat saat ini & sinkronkan ke SQL?",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (customer.hasValidCoordinates) {
+                        Text(
+                            text = "Koordinat Lama: ${customer.geotagString}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = String.format(Locale.US, "Koordinat Baru: %.6f, %.6f", newLat, newLng),
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingGpsCorrection = null
+                        onCorrectGpsTagging(newLat, newLng)
+                    },
+                    modifier = Modifier.testTag("confirm_gps_correction_button")
+                ) {
+                    Text("Simpan & Sinkron")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingGpsCorrection = null }) {
+                    Text("Batal")
+                }
+            }
         )
     }
 
@@ -1472,9 +1943,20 @@ fun CustomerDetailBottomSheet(
 fun MarkToStatusDialog(
     customer: Customer,
     isSaving: Boolean,
+    isAdmin: Boolean = false,
+    deviceLocation: Pair<Double, Double>? = null,
     onDismiss: () -> Unit,
-    onSubmit: (status: ToInspectionStatus, reason: String) -> Unit
+    onSubmit: (
+        status: ToInspectionStatus,
+        reason: String,
+        inspectionPhotoUri: Uri?,
+        saveAsLocationPhoto: Boolean,
+        correctedGpsLatLng: Pair<Double, Double>?
+    ) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var selectedStatus by remember(customer.id) {
         mutableStateOf(
             if (customer.isToCompleted) customer.resolvedInspectionStatus
@@ -1486,6 +1968,37 @@ fun MarkToStatusDialog(
     }
     var reasonError by remember { mutableStateOf(false) }
 
+    var pendingPhotoUri by remember(customer.id) { mutableStateOf<Uri?>(null) }
+    var saveAsLocationPhoto by remember(customer.id) { mutableStateOf(true) }
+    var showPhotoSourceDialog by remember { mutableStateOf(false) }
+    var useGpsCorrection by remember(customer.id) { mutableStateOf(false) }
+    var capturedGpsCoords by remember(customer.id) { mutableStateOf(deviceLocation) }
+    var isFetchingGps by remember { mutableStateOf(false) }
+
+    val inspectionPhotoActions = rememberPhotoPickerActions(cameraPrefix = "hasil_periksa") { uri ->
+        pendingPhotoUri = uri
+    }
+
+    val gpsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val granted = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            scope.launch {
+                isFetchingGps = true
+                val loc = LocationAndIntentHelper.fetchCurrentLocation(context)
+                isFetchingGps = false
+                if (loc != null) {
+                    capturedGpsCoords = loc
+                    useGpsCorrection = true
+                } else {
+                    Toast.makeText(context, "Lokasi GPS belum tersedia.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     val options = remember {
         listOf(
             ToInspectionStatus.SUDAH_PERIKSA,
@@ -1496,7 +2009,7 @@ fun MarkToStatusDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isSaving) onDismiss() },
-        title = { Text("Tandai Status TO") },
+        title = { Text("Form Hasil Pemeriksaan TO") },
         text = {
             Column(
                 modifier = Modifier
@@ -1574,6 +2087,181 @@ fun MarkToStatusDialog(
                     }
                 }
 
+                // Foto Hasil Pemeriksaan (kWh Meter / Foto Pelanggan) + Auto Geotag & Timestamp
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Foto Hasil Periksa (kWh / Pelanggan)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Foto otomatis diberi cap Geotag GPS & Timestamp pemeriksaan.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        val previewModel = remember(pendingPhotoUri, customer.inspectionPhotoUrl) {
+                            pendingPhotoUri ?: ImageStorageHelper.resolveDisplayImageModel(customer.inspectionPhotoUrl)
+                        }
+                        if (previewModel != null) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(130.dp)
+                            ) {
+                                AsyncImage(
+                                    model = previewModel,
+                                    contentDescription = "Pratinjau foto hasil pemeriksaan",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+
+                        FilledTonalButton(
+                            onClick = { showPhotoSourceDialog = true },
+                            enabled = !isSaving,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("mark_to_photo_button")
+                        ) {
+                            Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (pendingPhotoUri != null) "Ganti Foto Hasil Periksa" else "Ambil / Pilih Foto Periksa",
+                                maxLines = 1
+                            )
+                        }
+
+                        if (pendingPhotoUri != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !isSaving) { saveAsLocationPhoto = !saveAsLocationPhoto }
+                            ) {
+                                Checkbox(
+                                    checked = saveAsLocationPhoto,
+                                    onCheckedChange = { saveAsLocationPhoto = it },
+                                    enabled = !isSaving
+                                )
+                                Text(
+                                    text = "Simpan foto ini juga sebagai Foto Lokasi pelanggan",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Koreksi Tagging GPS (Lokasi Langsung)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isSaving) {
+                                    useGpsCorrection = !useGpsCorrection
+                                    if (useGpsCorrection && capturedGpsCoords == null && LocationAndIntentHelper.hasLocationPermission(context)) {
+                                        scope.launch {
+                                            isFetchingGps = true
+                                            capturedGpsCoords = LocationAndIntentHelper.fetchCurrentLocation(context)
+                                            isFetchingGps = false
+                                        }
+                                    }
+                                }
+                        ) {
+                            Checkbox(
+                                checked = useGpsCorrection,
+                                onCheckedChange = { checked ->
+                                    useGpsCorrection = checked
+                                    if (checked && capturedGpsCoords == null && LocationAndIntentHelper.hasLocationPermission(context)) {
+                                        scope.launch {
+                                            isFetchingGps = true
+                                            capturedGpsCoords = LocationAndIntentHelper.fetchCurrentLocation(context)
+                                            isFetchingGps = false
+                                        }
+                                    }
+                                },
+                                enabled = !isSaving
+                            )
+                            Text(
+                                text = "Koreksi Tagging (Gunakan GPS Lokasi Langsung)",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                        if (useGpsCorrection) {
+                            val resolvedCoords = capturedGpsCoords
+                            Text(
+                                text = if (resolvedCoords != null) {
+                                    String.format(Locale.US, "GPS Baru: %.6f, %.6f", resolvedCoords.first, resolvedCoords.second)
+                                } else {
+                                    "Koordinat GPS perangkat belum diperoleh."
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = if (resolvedCoords != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    if (LocationAndIntentHelper.hasLocationPermission(context)) {
+                                        scope.launch {
+                                            isFetchingGps = true
+                                            val loc = LocationAndIntentHelper.fetchCurrentLocation(context)
+                                            isFetchingGps = false
+                                            if (loc != null) capturedGpsCoords = loc
+                                            else Toast.makeText(context, "Lokasi GPS belum tersedia.", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } else {
+                                        gpsPermissionLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                                Manifest.permission.ACCESS_COARSE_LOCATION
+                                            )
+                                        )
+                                    }
+                                },
+                                enabled = !isSaving && !isFetchingGps,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("mark_to_capture_gps_button")
+                            ) {
+                                if (isFetchingGps) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Membaca GPS…")
+                                } else {
+                                    Icon(Icons.Rounded.GpsFixed, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Ambil GPS Lokasi Langsung")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = reasonDraft,
                     onValueChange = {
@@ -1584,13 +2272,13 @@ fun MarkToStatusDialog(
                     label = {
                         Text(
                             if (selectedStatus == ToInspectionStatus.ALASAN_LAIN) "Alasan / Keterangan *"
-                            else "Catatan / Alasan (Opsional)"
+                            else "Catatan / Hasil Periksa (Opsional)"
                         )
                     },
                     placeholder = {
                         Text(
                             when (selectedStatus) {
-                                ToInspectionStatus.SUDAH_PERIKSA -> "Contoh: Meter normal, segel utuh"
+                                ToInspectionStatus.SUDAH_PERIKSA -> "Contoh: kWh meter normal, segel utuh"
                                 ToInspectionStatus.TIDAK_KETEMU -> "Contoh: Rumah kosong / alamat pindah"
                                 else -> "Tulis alasan atau kondisi di lapangan…"
                             }
@@ -1607,9 +2295,9 @@ fun MarkToStatusDialog(
                         .testTag("mark_to_reason_input")
                 )
 
-                if (customer.isToCompleted) {
+                if (customer.isToCompleted && isAdmin) {
                     TextButton(
-                        onClick = { onSubmit(ToInspectionStatus.BELUM_DIPERIKSA, "") },
+                        onClick = { onSubmit(ToInspectionStatus.BELUM_DIPERIKSA, "", null, false, null) },
                         enabled = !isSaving,
                         modifier = Modifier.align(Alignment.Start)
                     ) {
@@ -1624,7 +2312,8 @@ fun MarkToStatusDialog(
                     if (selectedStatus == ToInspectionStatus.ALASAN_LAIN && reasonDraft.trim().isBlank()) {
                         reasonError = true
                     } else {
-                        onSubmit(selectedStatus, reasonDraft)
+                        val gpsOverride = if (useGpsCorrection) capturedGpsCoords else null
+                        onSubmit(selectedStatus, reasonDraft, pendingPhotoUri, saveAsLocationPhoto, gpsOverride)
                     }
                 },
                 enabled = !isSaving,
@@ -1638,7 +2327,7 @@ fun MarkToStatusDialog(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                 }
-                Text("Simpan & Kirim Notif")
+                Text("Simpan & Sinkron Otomatis")
             }
         },
         dismissButton = {
@@ -1647,6 +2336,15 @@ fun MarkToStatusDialog(
             }
         }
     )
+
+    if (showPhotoSourceDialog) {
+        PhotoSourcePickerDialog(
+            title = "Foto Hasil Periksa TO",
+            onDismiss = { showPhotoSourceDialog = false },
+            onCamera = inspectionPhotoActions.captureFromCamera,
+            onGallery = inspectionPhotoActions.pickFromGallery
+        )
+    }
 }
 
 @Composable
@@ -1743,6 +2441,7 @@ fun CustomerFormDialog(
     var notes by remember { mutableStateOf(initialCustomer?.notes.orEmpty()) }
     var nameError by remember { mutableStateOf(false) }
     var isFetchingGps by remember { mutableStateOf(false) }
+    var showHousePhotoSourceDialog by remember { mutableStateOf(false) }
 
     val parsedCoordsPreview = remember(latText, lngText) {
         val lat = GoogleSheetUrlParser.parseCoordinate(latText)
@@ -1832,29 +2531,22 @@ fun CustomerFormDialog(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedButton(
-                        onClick = photoActions.captureFromCamera,
-                        modifier = Modifier
-                            .weight(1f)
-                            .minimumInteractiveComponentSize()
-                            .testTag("form_camera_house_photo_button")
-                    ) {
-                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Kamera", maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = photoActions.pickFromGallery,
+                        onClick = { showHousePhotoSourceDialog = true },
                         modifier = Modifier
                             .weight(1f)
                             .minimumInteractiveComponentSize()
                             .testTag("form_pick_house_photo_button")
                     ) {
-                        Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Galeri", maxLines = 1)
+                        Text(
+                            text = if (housePhotoUrl.isNotBlank()) "Ganti Foto Lokasi" else "Ambil / Pilih Foto",
+                            maxLines = 1
+                        )
                     }
                     if (housePhotoUrl.isNotBlank()) {
                         TextButton(
@@ -1864,6 +2556,15 @@ fun CustomerFormDialog(
                             Text("Hapus")
                         }
                     }
+                }
+
+                if (showHousePhotoSourceDialog) {
+                    PhotoSourcePickerDialog(
+                        title = "Foto Lokasi Pelanggan",
+                        onDismiss = { showHousePhotoSourceDialog = false },
+                        onCamera = photoActions.captureFromCamera,
+                        onGallery = photoActions.pickFromGallery
+                    )
                 }
                 OutlinedTextField(
                     value = housePhotoUrl,

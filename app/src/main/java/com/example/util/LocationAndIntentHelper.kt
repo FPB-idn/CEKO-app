@@ -8,13 +8,20 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Looper
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.example.BuildConfig
 import com.example.model.Customer
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -30,6 +37,15 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tan
 
+data class PreviewCandidate(
+    val url: String,
+    val isAutoMap: Boolean = true,
+    val label: String = "Google Maps",
+    val pinNormX: Float = 0.5f,
+    val pinNormY: Float = 0.5f,
+    val showPinOverlay: Boolean = false
+)
+
 object LocationAndIntentHelper {
 
     fun hasGoogleMapsApiKey(): Boolean {
@@ -37,29 +53,120 @@ object LocationAndIntentHelper {
         return key.isNotBlank() && key != "MY_GOOGLE_MAPS_API_KEY"
     }
 
-    fun buildGoogleMapsPhotoPreviewUrl(customer: Customer): String? {
-        if (!customer.hasValidCoordinates) return null
-        val lat = customer.latitude ?: return null
-        val lng = customer.longitude ?: return null
-        if (hasGoogleMapsApiKey()) {
-            val key = BuildConfig.GOOGLE_MAPS_API_KEY.trim().trim('"')
-            return String.format(
-                Locale.US,
-                "https://maps.googleapis.com/maps/api/streetview?size=800x480&location=%.6f,%.6f&fov=80&pitch=5&source=outdoor&key=%s",
-                lat,
-                lng,
-                key
+    private fun latLngToTilePoint(lat: Double, lng: Double, zoom: Int): Triple<Int, Int, Pair<Float, Float>> {
+        val n = (1 shl zoom).toDouble()
+        val xExact = (lng + 180.0) / 360.0 * n
+        val latRad = Math.toRadians(lat.coerceIn(-85.0511, 85.0511))
+        val yExact = (1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n
+        val maxIdx = (1 shl zoom) - 1
+        val x = floor(xExact).toInt().coerceIn(0, maxIdx)
+        val y = floor(yExact).toInt().coerceIn(0, maxIdx)
+        val normX = (xExact - x).toFloat().coerceIn(0.08f, 0.92f)
+        val normY = (yExact - y).toFloat().coerceIn(0.08f, 0.92f)
+        return Triple(x, y, normX to normY)
+    }
+
+    fun buildLocationPreviewCandidates(customer: Customer): List<PreviewCandidate> {
+        val candidates = mutableListOf<PreviewCandidate>()
+        val explicit = customer.housePhotoUrl.trim()
+        if (explicit.isNotBlank()) {
+            candidates.add(
+                PreviewCandidate(
+                    url = explicit,
+                    isAutoMap = false,
+                    label = "Foto Lokasi",
+                    showPinOverlay = false
+                )
             )
         }
-        // Zero-key online aerial imagery tile at zoom 18 centered on the TO coordinates
-        val zoom = 18
-        val n = 1 shl zoom
-        val x = floor((lng + 180.0) / 360.0 * n).toInt().coerceIn(0, n - 1)
-        val latRad = Math.toRadians(lat.coerceIn(-85.0511, 85.0511))
-        val y = floor((1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n)
-            .toInt()
-            .coerceIn(0, n - 1)
-        return "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$zoom/$y/$x"
+
+        if (customer.hasValidCoordinates) {
+            val lat = customer.latitude!!
+            val lng = customer.longitude!!
+            if (hasGoogleMapsApiKey()) {
+                val key = BuildConfig.GOOGLE_MAPS_API_KEY.trim().trim('"')
+                candidates.add(
+                    PreviewCandidate(
+                        url = String.format(
+                            Locale.US,
+                            "https://maps.googleapis.com/maps/api/streetview?size=800x480&location=%.6f,%.6f&fov=80&pitch=5&source=outdoor&return_error_code=true&key=%s",
+                            lat,
+                            lng,
+                            key
+                        ),
+                        isAutoMap = true,
+                        label = "Street View",
+                        showPinOverlay = false
+                    )
+                )
+                candidates.add(
+                    PreviewCandidate(
+                        url = String.format(
+                            Locale.US,
+                            "https://maps.googleapis.com/maps/api/staticmap?center=%.6f,%.6f&zoom=18&size=800x480&maptype=hybrid&markers=color:red%%7C%.6f,%.6f&key=%s",
+                            lat,
+                            lng,
+                            lat,
+                            lng,
+                            key
+                        ),
+                        isAutoMap = true,
+                        label = "Google Maps",
+                        showPinOverlay = false
+                    )
+                )
+            }
+
+            // Tiered zero-key aerial & street tiles (ArcGIS zoom 17 -> zoom 16 -> ArcGIS Street -> OSM)
+            val (x17, y17, norm17) = latLngToTilePoint(lat, lng, 17)
+            candidates.add(
+                PreviewCandidate(
+                    url = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/17/$y17/$x17",
+                    isAutoMap = true,
+                    label = "Satelit Peta",
+                    pinNormX = norm17.first,
+                    pinNormY = norm17.second,
+                    showPinOverlay = true
+                )
+            )
+
+            val (x16, y16, norm16) = latLngToTilePoint(lat, lng, 16)
+            candidates.add(
+                PreviewCandidate(
+                    url = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/16/$y16/$x16",
+                    isAutoMap = true,
+                    label = "Satelit Area",
+                    pinNormX = norm16.first,
+                    pinNormY = norm16.second,
+                    showPinOverlay = true
+                )
+            )
+            candidates.add(
+                PreviewCandidate(
+                    url = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/16/$y16/$x16",
+                    isAutoMap = true,
+                    label = "Peta Jalan",
+                    pinNormX = norm16.first,
+                    pinNormY = norm16.second,
+                    showPinOverlay = true
+                )
+            )
+            candidates.add(
+                PreviewCandidate(
+                    url = "https://tile.openstreetmap.org/16/$x16/$y16.png",
+                    isAutoMap = true,
+                    label = "Peta OSM",
+                    pinNormX = norm16.first,
+                    pinNormY = norm16.second,
+                    showPinOverlay = true
+                )
+            )
+        }
+        return candidates
+    }
+
+    fun buildGoogleMapsPhotoPreviewUrl(customer: Customer): String? {
+        return buildLocationPreviewCandidates(customer).firstOrNull()?.url
     }
 
     /**
@@ -120,13 +227,50 @@ object LocationAndIntentHelper {
     }
 
     @SuppressLint("MissingPermission")
+    fun observeLocationUpdates(
+        context: Context,
+        intervalMs: Long = 10_000L,
+        minDistanceMeters: Float = 10f
+    ): Flow<Pair<Double, Double>> = callbackFlow {
+        if (!hasLocationPermission(context)) {
+            close()
+            return@callbackFlow
+        }
+        val client = LocationServices.getFusedLocationProviderClient(context)
+        val request = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, intervalMs)
+            .setMinUpdateIntervalMillis((intervalMs / 2L).coerceAtLeast(3_000L))
+            .setMinUpdateDistanceMeters(minDistanceMeters)
+            .build()
+
+        val callback = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                val loc = result.lastLocation ?: return
+                if (!(loc.latitude == 0.0 && loc.longitude == 0.0)) {
+                    trySend(loc.latitude to loc.longitude)
+                }
+            }
+        }
+
+        client.lastLocation.addOnSuccessListener { loc ->
+            if (loc != null && !(loc.latitude == 0.0 && loc.longitude == 0.0)) {
+                trySend(loc.latitude to loc.longitude)
+            }
+        }
+        client.requestLocationUpdates(request, callback, Looper.getMainLooper())
+
+        awaitClose {
+            client.removeLocationUpdates(callback)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     suspend fun fetchCurrentLocation(context: Context): Pair<Double, Double>? {
         if (!hasLocationPermission(context)) return null
         val client = LocationServices.getFusedLocationProviderClient(context)
         val tokenSource = CancellationTokenSource()
 
         val fresh = suspendCancellableCoroutine<Pair<Double, Double>?> { cont ->
-            client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, tokenSource.token)
+            client.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, tokenSource.token)
                 .addOnSuccessListener { location ->
                     if (cont.isActive) {
                         cont.resume(location?.let { it.latitude to it.longitude })

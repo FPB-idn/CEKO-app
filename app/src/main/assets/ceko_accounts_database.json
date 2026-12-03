@@ -1,0 +1,57 @@
+[
+  {
+    "id": "adm-5fdc99ce",
+    "fullName": "Fpb",
+    "username": "admin",
+    "passwordHash": "v1$PBKDF2WithHmacSHA256$65536$jiNCNvnJwBqR9vO4r8Qc8Q==$1qeNU3ROF6Xl3PTQg+7Ufm5g8TW5jdkNzdqY7osM0yo=",
+    "role": "ADMIN",
+    "isActive": true,
+    "profilePhotoUri": "",
+    "createdAtMs": 1796114625859,
+    "lastSeenEpochMs": 1796118063695
+  },
+  {
+    "id": "adm-e0306b9e",
+    "fullName": "feby perdana bhakti",
+    "username": "fpb",
+    "passwordHash": "v1$PBKDF2WithHmacSHA256$65536$72UGMmrTEXefH/Gmy/JXnA==$ZNdn/wSLCJfbjG/ktT3Oqk0Zrny17QrAdJz+e2w0liA=",
+    "role": "ADMIN",
+    "isActive": true,
+    "profilePhotoUri": "/data/user/0/com.aistudio.pelangganmap.vqtrmn/files/avatars/avatar_adm-e0306b9e_1796103344897.jpg",
+    "createdAtMs": 1796057831171,
+    "lastSeenEpochMs": 1796112726652
+  },
+  {
+    "id": "usr-3f4d4d28",
+    "fullName": "tester",
+    "username": "tester",
+    "passwordHash": "v1$PBKDF2WithHmacSHA256$65536$11zz10kC/oDEUez55Rnn2w==$WhoOU0biUZc3FAtqLWr/FajSA6RxIl4/UoHFVAakRGc=",
+    "role": "VIEWER",
+    "isActive": true,
+    "profilePhotoUri": "",
+    "createdAtMs": 1796057920855,
+    "lastSeenEpochMs": 0
+  },
+  {
+    "id": "usr-855e678f",
+    "fullName": "user",
+    "username": "user",
+    "passwordHash": "v1$PBKDF2WithHmacSHA256$65536$71pdvyZvU+PdMLxQnQKRsA==$toQEWimXwlFuNAAg58IvUZmFyRb5Hfw3NRMcLYaa4ho=",
+    "role": "VIEWER",
+    "isActive": true,
+    "profilePhotoUri": "",
+    "createdAtMs": 1796114953960,
+    "lastSeenEpochMs": 1796117509214
+  },
+  {
+    "id": "usr-b435c17a",
+    "fullName": "Gigat",
+    "username": "gigat",
+    "passwordHash": "v1$PBKDF2WithHmacSHA256$65536$i+tDhc+ZSRmyLvq0/msLBQ==$MsGv54vYlR43YCbb3k7eVA+wCuH/VLYizwvAaYkIGFc=",
+    "role": "VIEWER",
+    "isActive": true,
+    "profilePhotoUri": "",
+    "createdAtMs": 1796057899203,
+    "lastSeenEpochMs": 1796058833468
+  }
+]

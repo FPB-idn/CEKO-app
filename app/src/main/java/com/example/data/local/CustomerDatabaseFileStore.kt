@@ -10,12 +10,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 
 /**
  * Stores and maintains the fixed, non-removable customer database CSV file
  * (`ceko_pelanggan_database.csv`) directly in app internal storage.
- * Initialized automatically from the bundled asset `ceko_pelanggan_database.csv`.
+ * Initialized lazily on background IO from the bundled asset `ceko_pelanggan_database.csv`.
  */
 class CustomerDatabaseFileStore(context: Context) {
 
@@ -24,54 +27,62 @@ class CustomerDatabaseFileStore(context: Context) {
 
     val databaseFile: File = File(appContext.filesDir, CUSTOMER_DB_FILE_NAME)
 
-    init {
-        ensureDatabaseFileExistsSync()
-    }
-
     fun ensureDatabaseFileExistsSync() {
-        val existingHasRows = databaseFile.exists() &&
-            databaseFile.length() > 0L &&
-            hasDataRows(runCatching { databaseFile.readText(Charsets.UTF_8) }.getOrDefault(""))
-        if (existingHasRows) return
+        if (databaseFile.exists() && databaseFile.length() > 0L && fileHasDataRows(databaseFile)) {
+            return
+        }
 
         val candidateAssets = listOf(CUSTOMER_DB_FILE_NAME, ALT_CUSTOMER_DB_FILE_NAME)
-        val bundledWithRows = candidateAssets.firstNotNullOfOrNull { assetName ->
-            runCatching {
-                appContext.assets.open(assetName)
-                    .bufferedReader(Charsets.UTF_8)
-                    .use { it.readText() }
-                    .takeIf { hasDataRows(it) }
-            }.getOrNull()
-        }
-        if (bundledWithRows != null) {
-            runCatching { writeTextAtomic(databaseFile, bundledWithRows) }
-            return
+        for (assetName in candidateAssets) {
+            val copied = runCatching {
+                val parent = databaseFile.parentFile ?: appContext.filesDir
+                if (!parent.exists()) parent.mkdirs()
+                val tmp = File(parent, "${databaseFile.name}.tmp")
+                appContext.assets.open(assetName).use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                }
+                if (fileHasDataRows(tmp)) {
+                    if (!tmp.renameTo(databaseFile)) {
+                        tmp.copyTo(databaseFile, overwrite = true)
+                        tmp.delete()
+                    }
+                    true
+                } else {
+                    tmp.delete()
+                    false
+                }
+            }.getOrDefault(false)
+            if (copied) return
         }
 
         if (databaseFile.exists() && databaseFile.length() > 0L) return
         runCatching {
-            val bundledContent = appContext.assets.open(CUSTOMER_DB_FILE_NAME)
-                .bufferedReader(Charsets.UTF_8)
-                .use { it.readText() }
-                .ifBlank { "${GoogleSheetsRepository.CSV_TEMPLATE_HEADER}\n" }
-            writeTextAtomic(databaseFile, bundledContent)
-        }.onFailure {
-            runCatching {
-                writeTextAtomic(databaseFile, "${GoogleSheetsRepository.CSV_TEMPLATE_HEADER}\n")
-            }
+            writeTextAtomic(databaseFile, "${GoogleSheetsRepository.CSV_TEMPLATE_HEADER}\n")
         }
     }
 
-    private fun hasDataRows(csvContent: String): Boolean {
-        return csvContent.lineSequence().count { it.isNotBlank() } > 1
+    private fun fileHasDataRows(file: File): Boolean {
+        return runCatching {
+            file.bufferedReader(Charsets.UTF_8).use { reader ->
+                var nonBlankCount = 0
+                while (nonBlankCount < 2) {
+                    val line = reader.readLine() ?: break
+                    if (line.isNotBlank()) nonBlankCount++
+                }
+                nonBlankCount > 1
+            }
+        }.getOrDefault(false)
     }
 
     suspend fun readCustomersFromFile(): List<Customer> = mutex.withLock {
         withContext(Dispatchers.IO) {
             ensureDatabaseFileExistsSync()
             runCatching {
-                val raw = databaseFile.readText(Charsets.UTF_8)
-                CsvParser.parseCustomersCsv(raw).first
+                databaseFile.bufferedReader(Charsets.UTF_8).use { reader ->
+                    CsvParser.parseCustomersCsvStream(reader).first
+                }
             }.getOrDefault(emptyList())
         }
     }
@@ -79,12 +90,20 @@ class CustomerDatabaseFileStore(context: Context) {
     suspend fun saveCustomersToFile(customers: List<Customer>) {
         mutex.withLock {
             withContext(Dispatchers.IO) {
-                val csv = if (customers.isEmpty()) {
-                    "${GoogleSheetsRepository.CSV_TEMPLATE_HEADER}\n"
-                } else {
-                    CsvParser.exportCustomersToCsv(customers)
+                val parent = databaseFile.parentFile ?: appContext.filesDir
+                if (!parent.exists()) parent.mkdirs()
+                val tmp = File(parent, "${databaseFile.name}.tmp")
+                BufferedWriter(OutputStreamWriter(FileOutputStream(tmp), Charsets.UTF_8), 32 * 1024).use { writer ->
+                    if (customers.isEmpty()) {
+                        writer.write("${GoogleSheetsRepository.CSV_TEMPLATE_HEADER}\n")
+                    } else {
+                        CsvParser.writeCustomersToCsv(customers, writer)
+                    }
                 }
-                writeTextAtomic(databaseFile, csv)
+                if (!tmp.renameTo(databaseFile)) {
+                    tmp.copyTo(databaseFile, overwrite = true)
+                    tmp.delete()
+                }
             }
         }
     }

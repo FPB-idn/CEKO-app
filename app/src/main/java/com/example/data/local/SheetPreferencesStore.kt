@@ -35,10 +35,18 @@ class SheetPreferencesStore(private val context: Context) {
         runCatching { json.decodeFromString<List<Customer>>(raw) }.getOrDefault(emptyList())
     }
 
+    /**
+     * Persists sync diagnostics config. Large datasets (>500 rows) are stored exclusively in
+     * `ceko_pelanggan_database.csv` via CustomerDatabaseFileStore to prevent DataStore serialization lag.
+     */
     suspend fun saveSyncSnapshot(config: SheetConfig, customers: List<Customer>) {
         context.sheetDataStore.edit { prefs ->
             prefs[Keys.SHEET_CONFIG] = json.encodeToString(config)
-            prefs[Keys.CACHED_CUSTOMERS] = json.encodeToString(customers)
+            if (customers.size <= 500) {
+                prefs[Keys.CACHED_CUSTOMERS] = json.encodeToString(customers)
+            } else {
+                prefs.remove(Keys.CACHED_CUSTOMERS)
+            }
         }
     }
 

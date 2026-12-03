@@ -20,6 +20,13 @@ data class SavedImageResult(
     val exifGeotag: Pair<Double, Double>?
 )
 
+data class StampedImageResult(
+    val dataUri: String,
+    val timestampMs: Long,
+    val latitude: Double?,
+    val longitude: Double?
+)
+
 object ImageStorageHelper {
 
     private val DRIVE_FILE_REGEX = Regex("""drive\.google\.com/file/d/([a-zA-Z0-9_-]+)""")
@@ -84,6 +91,152 @@ object ImageStorageHelper {
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun encodeStampedInspectionImageToDataUri(
+        context: Context,
+        sourceUri: Uri,
+        latitude: Double?,
+        longitude: Double?,
+        timestampMs: Long = System.currentTimeMillis(),
+        tagTitle: String = "HASIL PERIKSA P2TL",
+        maxDimensionPx: Int = 800,
+        quality: Int = 74
+    ): Result<StampedImageResult> = withContext(Dispatchers.IO) {
+        try {
+            val resolver = context.contentResolver
+            var orientation = ExifInterface.ORIENTATION_NORMAL
+            var exifCoords: Pair<Double, Double>? = null
+
+            resolver.openInputStream(sourceUri)?.use { exifStream ->
+                runCatching {
+                    val exif = ExifInterface(exifStream)
+                    exif.latLong?.let { latLng ->
+                        if (latLng.size == 2 && !(latLng[0] == 0.0 && latLng[1] == 0.0)) {
+                            exifCoords = latLng[0] to latLng[1]
+                        }
+                    }
+                    orientation = exif.getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                }
+            }
+
+            val resolvedLat = latitude ?: exifCoords?.first
+            val resolvedLng = longitude ?: exifCoords?.second
+
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(sourceUri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOpts)
+            }
+
+            val maxSide = max(boundsOpts.outWidth, boundsOpts.outHeight)
+            var sampleSize = 1
+            while (maxSide / sampleSize > maxDimensionPx * 2) {
+                sampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = resolver.openInputStream(sourceUri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: return@withContext Result.failure(IllegalStateException("Gagal membaca foto dari kamera/galeri."))
+
+            val oriented = applyExifOrientation(decoded, orientation)
+            val scaled = scaleDownIfNeeded(oriented, maxDimensionPx)
+            if (oriented !== decoded) decoded.recycle()
+            if (scaled !== oriented) oriented.recycle()
+
+            val stamped = drawGeotagTimestampWatermark(
+                source = scaled,
+                tagTitle = tagTitle,
+                timestampMs = timestampMs,
+                latitude = resolvedLat,
+                longitude = resolvedLng
+            )
+            if (stamped !== scaled) scaled.recycle()
+
+            val baos = ByteArrayOutputStream()
+            stamped.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(35, 92), baos)
+            stamped.recycle()
+
+            val encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            Result.success(
+                StampedImageResult(
+                    dataUri = "data:image/jpeg;base64,$encoded",
+                    timestampMs = timestampMs,
+                    latitude = resolvedLat,
+                    longitude = resolvedLng
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun drawGeotagTimestampWatermark(
+        source: Bitmap,
+        tagTitle: String,
+        timestampMs: Long,
+        latitude: Double?,
+        longitude: Double?
+    ): Bitmap {
+        val mutable = if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
+            source
+        } else {
+            source.copy(Bitmap.Config.ARGB_8888, true)
+        }
+        val canvas = android.graphics.Canvas(mutable)
+        val width = mutable.width.toFloat()
+        val height = mutable.height.toFloat()
+
+        val textSize = (width * 0.028f).coerceIn(13f, 26f)
+        val pad = textSize * 0.75f
+        val lineGap = textSize * 1.28f
+
+        val sdf = java.text.SimpleDateFormat("dd MMM yyyy HH:mm:ss", java.util.Locale("id", "ID"))
+        val timeText = "Waktu: ${sdf.format(java.util.Date(timestampMs))}"
+        val gpsText = if (latitude != null && longitude != null) {
+            String.format(java.util.Locale.US, "Geotag: %.6f, %.6f", latitude, longitude)
+        } else {
+            "Geotag: GPS tidak tersedia"
+        }
+        val headerText = "$tagTitle • P2TL_CICURUG @2026"
+
+        val titlePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF86EFAC.toInt()
+            this.textSize = textSize * 0.92f
+            typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+        }
+        val bodyPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            this.textSize = textSize
+            typeface = android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+        }
+
+        val barHeight = pad * 2f + lineGap * 2.85f
+        val barTop = (height - barHeight).coerceAtLeast(0f)
+
+        val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xB8090E16.toInt()
+            style = android.graphics.Paint.Style.FILL
+        }
+        canvas.drawRect(0f, barTop, width, height, bgPaint)
+
+        val accentPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF16A34A.toInt()
+            style = android.graphics.Paint.Style.FILL
+        }
+        canvas.drawRect(0f, barTop, width, barTop + 3f, accentPaint)
+
+        var y = barTop + pad + textSize * 0.85f
+        canvas.drawText(headerText, pad, y, titlePaint)
+        y += lineGap
+        canvas.drawText(timeText, pad, y, bodyPaint)
+        y += lineGap
+        canvas.drawText(gpsText, pad, y, bodyPaint)
+
+        return mutable
     }
 
     suspend fun savePickedImage(

@@ -27,6 +27,7 @@ import com.example.model.ToInspectionStatus
 import com.example.model.ToNotificationEvent
 import com.example.model.UserAccount
 import com.example.model.UserRole
+import com.example.util.FileAttachmentHelper
 import com.example.util.ImageStorageHelper
 import com.example.util.LocationAndIntentHelper
 import com.example.util.NetworkMonitor
@@ -35,6 +36,10 @@ import com.example.util.ToNotificationHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,7 +54,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedWriter
@@ -209,6 +213,12 @@ class CustomerViewModel(
     private var preLoginSyncJob: Job? = null
     @Volatile
     private var hasSyncedSqlOnStartup = false
+    @Volatile
+    private var lastCustomerDeltaSyncMs = 0L
+    @Volatile
+    private var lastGpsPushMs = 0L
+    @Volatile
+    private var lastPushedGpsCoords: Pair<Double, Double>? = null
 
     private val debouncedFiltersFlow: Flow<FilterCriteria> = combine(
         filterCriteria.map { it.searchQuery }.debounce(200L).distinctUntilChanged(),
@@ -420,7 +430,8 @@ class CustomerViewModel(
 
     init {
         ToNotificationHelper.ensureChannel(application.applicationContext)
-        startOnlineSyncLoop()
+        startFastChatSyncLoop()
+        startOnlinePresenceSyncLoop()
         var hadInitialLaunch = false
         viewModelScope.launch {
             networkMonitor.isOnline
@@ -452,13 +463,15 @@ class CustomerViewModel(
         if (bootstrapJob?.isActive == true) return
         bootstrapJob = viewModelScope.launch {
             transientState.update { it.copy(isAuthLoading = true, authError = null) }
-            customerDbFileStore.ensureDatabaseFileExistsSync()
+            withContext(Dispatchers.IO) {
+                customerDbFileStore.ensureDatabaseFileExistsSync()
+            }
             accountDbStore.ensureBundledAccountsLoaded()
 
             if (rawCustomersState.value.isEmpty()) {
                 val localSeed = loadLocalCustomersFallback()
                 if (localSeed.isNotEmpty()) {
-                    rawCustomersState.value = localSeed
+                    applyLoadedCustomers(localSeed, sourceLabel = "Database Bawaan", persistLocally = false)
                 }
             }
 
@@ -489,7 +502,7 @@ class CustomerViewModel(
 
                 usersResult.onSuccess { remoteUsers ->
                     if (remoteUsers.isNotEmpty()) {
-                        persistUsersLocally(remoteUsers)
+                        persistUsersLocallyIfChanged(remoteUsers)
                     } else {
                         val bundledUsers = accountDbStore.accountsFlow.value
                         if (bundledUsers.isNotEmpty()) {
@@ -527,7 +540,8 @@ class CustomerViewModel(
                     )
                 }
                 if (sqlCfg.isConfigured) {
-                    sqlRepo.touchUserPresenceInSql(sqlCfg, restoredUser.id)
+                    val loc = filterCriteria.value.userLocation
+                    sqlRepo.touchUserPresenceInSql(sqlCfg, restoredUser.id, loc?.first, loc?.second)
                 }
                 loadOnlineDataAfterAuth(restoredUser)
             } else {
@@ -538,7 +552,7 @@ class CustomerViewModel(
                         loggedInUserId = null
                     )
                 }
-                // Automatically sync the entire Turso SQL database on first install without requiring login first
+                // Automatically sync the Turso SQL database on first install without requiring login first
                 if (online && sqlCfg.isConfigured && !hasSyncedSqlOnStartup && preLoginSyncJob?.isActive != true) {
                     preLoginSyncJob = viewModelScope.launch {
                         syncFullDatabasePreLogin(sqlCfg)
@@ -550,45 +564,56 @@ class CustomerViewModel(
 
     private suspend fun syncFullDatabasePreLogin(sqlCfg: OnlineSqlConfig) {
         val wsId = CustomerUiState.DEFAULT_WORKSPACE_ID
+        val localCount = rawCustomersState.value.size
         transientState.update {
             it.copy(
                 syncState = SyncUiState.Loading,
-                isLoadingLargeDataset = true,
+                isLoadingLargeDataset = localCount == 0,
                 datasetLoadProgress = "Menyinkronkan database Turso otomatis…",
                 datasetLoadFraction = null
             )
         }
 
-        val custRes = sqlRepo.fetchCustomersFromSql(
-            config = sqlCfg,
-            pageSize = 2_000,
-            maxTotal = 100_000,
-            onPageLoaded = { loaded ->
-                transientState.update {
-                    it.copy(
-                        isLoadingLargeDataset = true,
-                        datasetLoadProgress = "Menyinkronkan $loaded data TO dari Turso…"
-                    )
+        val (chatRes, cfgRes, remoteCountRes) = coroutineScope {
+            val chatDef = async { sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId) }
+            val cfgDef = async { sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId) }
+            val countDef = async { sqlRepo.fetchCustomerCountFromSql(sqlCfg) }
+            Triple(chatDef.await(), cfgDef.await(), countDef.await())
+        }
+        chatRes.onSuccess { remoteMsgs -> chatStore.saveMessages(remoteMsgs) }
+        cfgRes.onSuccess { remoteChatCfg -> chatStore.saveChatConfig(remoteChatCfg) }
+
+        val remoteCount = remoteCountRes.getOrNull()
+        val nowSyncMarker = System.currentTimeMillis()
+
+        val syncOutcome: Result<List<Customer>> = when {
+            remoteCount != null && remoteCount > 0 && remoteCount == localCount -> {
+                sqlRepo.fetchModifiedCustomersFromSql(sqlCfg, sinceUpdatedMs = lastCustomerDeltaSyncMs).map { modified ->
+                    if (modified.isEmpty()) rawCustomersState.value
+                    else mergeCustomerUpdates(rawCustomersState.value, modified)
                 }
             }
-        )
-
-        sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId).onSuccess { remoteMsgs ->
-            chatStore.saveMessages(remoteMsgs)
-        }
-        sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId).onSuccess { remoteChatCfg ->
-            chatStore.saveChatConfig(remoteChatCfg)
-        }
-
-        if (custRes.isSuccess) {
-            val remoteCustomers = custRes.getOrNull().orEmpty()
-            val finalCustomers = if (remoteCustomers.isNotEmpty()) {
-                applyLoadedCustomers(remoteCustomers, sourceLabel = "SQL Online", persistLocally = true)
-                remoteCustomers
-            } else {
-                val builtInSeed = loadLocalCustomersFallback()
+            remoteCount != null && remoteCount > 0 -> {
+                sqlRepo.fetchCustomersFromSql(
+                    config = sqlCfg,
+                    pageSize = 5_000,
+                    maxTotal = 100_000,
+                    knownTotalCount = remoteCount,
+                    onPageLoaded = { loaded ->
+                        val frac = (loaded.toFloat() / remoteCount.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        transientState.update {
+                            it.copy(
+                                isLoadingLargeDataset = true,
+                                datasetLoadProgress = "Menyinkronkan $loaded / $remoteCount data TO…",
+                                datasetLoadFraction = frac
+                            )
+                        }
+                    }
+                )
+            }
+            remoteCount == 0 -> {
+                val builtInSeed = rawCustomersState.value.ifEmpty { loadLocalCustomersFallback() }
                 if (builtInSeed.isNotEmpty()) {
-                    applyLoadedCustomers(builtInSeed, sourceLabel = "Database Bawaan", persistLocally = true)
                     val bundledUsers = accountDbStore.accountsFlow.value
                     sqlRepo.syncAllEntities(
                         config = sqlCfg,
@@ -598,7 +623,23 @@ class CustomerViewModel(
                         chatMessages = chatStore.messagesFlow.value
                     )
                 }
-                builtInSeed
+                Result.success(builtInSeed)
+            }
+            else -> Result.failure(
+                remoteCountRes.exceptionOrNull() ?: IllegalStateException("Gagal memeriksa database SQL.")
+            )
+        }
+
+        if (syncOutcome.isSuccess) {
+            lastCustomerDeltaSyncMs = (nowSyncMarker - 5_000L).coerceAtLeast(0L)
+            val syncedList = syncOutcome.getOrNull().orEmpty()
+            if (syncedList.isNotEmpty()) {
+                val changedFromCurrent = syncedList !== rawCustomersState.value
+                applyLoadedCustomers(
+                    customers = syncedList,
+                    sourceLabel = "SQL Online",
+                    persistLocally = changedFromCurrent
+                )
             }
             val counts = sqlRepo.fetchTableCounts(sqlCfg).getOrNull()
             val usersCount = maxOf(counts?.usersCount ?: 0, accountDbStore.accountsFlow.value.size)
@@ -606,7 +647,7 @@ class CustomerViewModel(
                 counts?.adminsCount ?: 0,
                 accountDbStore.accountsFlow.value.count { it.role == UserRole.ADMIN && it.isActive }
             )
-            val customersCount = maxOf(counts?.customersCount ?: 0, finalCustomers.size)
+            val customersCount = maxOf(counts?.customersCount ?: 0, syncedList.size)
             sqlPrefsStore.saveSyncStats(
                 adminsCount = adminsCount,
                 usersCount = usersCount,
@@ -623,7 +664,7 @@ class CustomerViewModel(
                 )
             }
         } else {
-            val errMsg = custRes.exceptionOrNull()?.localizedMessage ?: "Gagal menyinkronkan database Turso."
+            val errMsg = syncOutcome.exceptionOrNull()?.localizedMessage ?: "Gagal menyinkronkan database Turso."
             transientState.update {
                 it.copy(
                     isLoadingLargeDataset = false,
@@ -642,7 +683,7 @@ class CustomerViewModel(
     ) {
         if (!networkMonitor.checkConnectivityNow()) {
             transientState.update {
-                it.copy(authError = "Membutuhkan koneksi jaringan aktif untuk masuk ke TOPCER v2.0.")
+                it.copy(authError = "Membutuhkan koneksi jaringan aktif untuk masuk ke TOPCER v2.1.")
             }
             return
         }
@@ -857,7 +898,13 @@ class CustomerViewModel(
 
     private fun loadOnlineDataAfterAuth(user: UserAccount) {
         viewModelScope.launch {
-            val needFullSpinner = !hasSyncedSqlOnStartup || rawCustomersState.value.isEmpty()
+            if (rawCustomersState.value.isEmpty()) {
+                val localSeed = loadLocalCustomersFallback()
+                if (localSeed.isNotEmpty()) {
+                    applyLoadedCustomers(localSeed, sourceLabel = "Database Lokal", persistLocally = false)
+                }
+            }
+            val needFullSpinner = !hasSyncedSqlOnStartup && rawCustomersState.value.isEmpty()
             transientState.update {
                 it.copy(
                     isInitialCustomersLoading = needFullSpinner,
@@ -874,26 +921,47 @@ class CustomerViewModel(
             val wsId = CustomerUiState.DEFAULT_WORKSPACE_ID
 
             if (sqlCfg.isConfigured && networkMonitor.checkConnectivityNow()) {
-                // 1. Load Chat Messages & Chat Settings from Online SQL (or initialize baseline from pre-synced store)
-                val chatRes = sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId)
+                // 1. Load Chat Messages, Chat Settings, Admin Notifs, and Customer Count in parallel
+                val (chatRes, cfgRes, remoteCountRes, _) = coroutineScope {
+                    val chatDef = async { sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId) }
+                    val cfgDef = async { sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId) }
+                    val countDef = async { sqlRepo.fetchCustomerCountFromSql(sqlCfg) }
+                    val adminDef = async {
+                        if (user.role == UserRole.ADMIN) {
+                            syncAdminInspectionNotifications(sqlCfg, isInitialLoad = observedAdminNotifIds.isEmpty())
+                        }
+                    }
+                    listOf(chatDef, cfgDef, countDef, adminDef)
+                    QuadResult(
+                        chatDef.await(),
+                        cfgDef.await(),
+                        countDef.await(),
+                        adminDef.await()
+                    )
+                }
+
                 if (chatRes.isSuccess) {
                     processSyncedChatMessages(chatRes.getOrThrow(), currentUser = user, isInitialLoad = !hasInitializedChatBaseline)
                 } else if (!hasInitializedChatBaseline && chatStore.messagesFlow.value.isNotEmpty()) {
                     processSyncedChatMessages(chatStore.messagesFlow.value, currentUser = user, isInitialLoad = true)
                 }
-                sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId).onSuccess { remoteChatCfg ->
+                cfgRes.onSuccess { remoteChatCfg ->
                     chatStore.saveChatConfig(remoteChatCfg)
                 }
-                if (user.role == UserRole.ADMIN) {
-                    syncAdminInspectionNotifications(sqlCfg, isInitialLoad = observedAdminNotifIds.isEmpty())
-                }
 
-                // 2. Skip redundant full customer fetch if pre-login sync already downloaded matching count
-                val remoteCount = if (hasSyncedSqlOnStartup && rawCustomersState.value.isNotEmpty()) {
-                    sqlRepo.fetchCustomerCountFromSql(sqlCfg).getOrNull()
-                } else null
+                // 2. First-login / startup customer sync only (incremental delta afterwards)
+                val localCount = rawCustomersState.value.size
+                val remoteCount = remoteCountRes.getOrNull()
+                val nowSyncMarker = System.currentTimeMillis()
 
-                if (remoteCount != null && remoteCount == rawCustomersState.value.size) {
+                if (hasSyncedSqlOnStartup && localCount > 0 && (remoteCount == null || remoteCount == localCount)) {
+                    sqlRepo.fetchModifiedCustomersFromSql(sqlCfg, sinceUpdatedMs = lastCustomerDeltaSyncMs).onSuccess { modified ->
+                        if (modified.isNotEmpty()) {
+                            val merged = mergeCustomerUpdates(rawCustomersState.value, modified)
+                            applyLoadedCustomers(merged, sourceLabel = "SQL Online", persistLocally = true)
+                        }
+                        lastCustomerDeltaSyncMs = (nowSyncMarker - 5_000L).coerceAtLeast(0L)
+                    }
                     transientState.update {
                         it.copy(
                             isInitialCustomersLoading = false,
@@ -906,22 +974,60 @@ class CustomerViewModel(
                     return@launch
                 }
 
+                if (remoteCount != null && remoteCount > 0 && remoteCount == localCount) {
+                    val deltaRes = sqlRepo.fetchModifiedCustomersFromSql(sqlCfg, sinceUpdatedMs = lastCustomerDeltaSyncMs)
+                    val modified = deltaRes.getOrNull().orEmpty()
+                    val finalList = if (modified.isNotEmpty()) {
+                        mergeCustomerUpdates(rawCustomersState.value, modified).also { merged ->
+                            applyLoadedCustomers(merged, sourceLabel = "SQL Online", persistLocally = true)
+                        }
+                    } else {
+                        rawCustomersState.value
+                    }
+                    if (deltaRes.isSuccess) {
+                        lastCustomerDeltaSyncMs = (nowSyncMarker - 5_000L).coerceAtLeast(0L)
+                    }
+                    val counts = sqlRepo.fetchTableCounts(sqlCfg).getOrNull()
+                    sqlPrefsStore.saveSyncStats(
+                        adminsCount = counts?.adminsCount ?: uiState.value.totalAdminsCount,
+                        usersCount = counts?.usersCount ?: uiState.value.users.size,
+                        customersCount = finalList.size,
+                        statusMessage = "Tersinkron SQL (${finalList.size} TO)"
+                    )
+                    hasSyncedSqlOnStartup = true
+                    transientState.update {
+                        it.copy(
+                            isInitialCustomersLoading = false,
+                            isLoadingLargeDataset = false,
+                            datasetLoadProgress = "",
+                            datasetLoadFraction = null,
+                            syncState = SyncUiState.Success("SQL Online tersinkron (${finalList.size} TO)")
+                        )
+                    }
+                    return@launch
+                }
+
                 val sqlCustRes = sqlRepo.fetchCustomersFromSql(
                     config = sqlCfg,
-                    pageSize = 2_000,
+                    pageSize = 5_000,
                     maxTotal = 100_000,
+                    knownTotalCount = remoteCount,
                     onPageLoaded = { loaded ->
+                        val frac = if (remoteCount != null && remoteCount > 0) {
+                            (loaded.toFloat() / remoteCount).coerceIn(0f, 1f)
+                        } else null
                         transientState.update {
                             it.copy(
                                 isLoadingLargeDataset = true,
                                 datasetLoadProgress = "Memuat $loaded data TO dari SQL Online…",
-                                datasetLoadFraction = null
+                                datasetLoadFraction = frac
                             )
                         }
                     }
                 )
                 val loadedCustomers = sqlCustRes.getOrNull().orEmpty()
                 if (loadedCustomers.isNotEmpty()) {
+                    lastCustomerDeltaSyncMs = (nowSyncMarker - 5_000L).coerceAtLeast(0L)
                     applyLoadedCustomers(loadedCustomers, sourceLabel = "SQL Online", persistLocally = true)
                     val counts = sqlRepo.fetchTableCounts(sqlCfg).getOrNull()
                     sqlPrefsStore.saveSyncStats(
@@ -941,8 +1047,7 @@ class CustomerViewModel(
                         )
                     }
                 } else {
-                    // Fallback seed from local database file if SQL customers table is still empty
-                    val seed = loadLocalCustomersFallback()
+                    val seed = rawCustomersState.value.ifEmpty { loadLocalCustomersFallback() }
                     applyLoadedCustomers(seed, sourceLabel = "Cache Awal", persistLocally = false)
                     if (seed.isNotEmpty() && sqlCustRes.isSuccess) {
                         val sqlUsers = buildSqlUserRecords(accountDbStore.accountsFlow.value)
@@ -981,7 +1086,7 @@ class CustomerViewModel(
                     }
                 }
             } else {
-                val localCustomers = loadLocalCustomersFallback()
+                val localCustomers = rawCustomersState.value.ifEmpty { loadLocalCustomersFallback() }
                 applyLoadedCustomers(localCustomers, sourceLabel = "Database Lokal", persistLocally = false)
                 transientState.update {
                     it.copy(
@@ -994,9 +1099,22 @@ class CustomerViewModel(
         }
     }
 
+    private suspend fun mergeCustomerUpdates(
+        base: List<Customer>,
+        updates: List<Customer>
+    ): List<Customer> = withContext(Dispatchers.Default) {
+        if (base.isEmpty()) return@withContext updates
+        val byId = updates.associateBy { it.id }
+        val byIdPel = updates.filter { it.idPelanggan.isNotBlank() }.associateBy { it.idPelanggan }
+        base.map { existing ->
+            byId[existing.id] ?: byIdPel[existing.idPelanggan] ?: existing
+        }
+    }
+
     private suspend fun loadLocalCustomersFallback(): List<Customer> {
-        val cached = sheetStore.cachedCustomersFlow.first()
-        return if (cached.isNotEmpty()) cached else customerDbFileStore.readCustomersFromFile()
+        val fromFile = customerDbFileStore.readCustomersFromFile()
+        if (fromFile.isNotEmpty()) return fromFile
+        return sheetStore.cachedCustomersFlow.first()
     }
 
     private suspend fun applyLoadedCustomers(
@@ -1006,7 +1124,7 @@ class CustomerViewModel(
     ) {
         rawCustomersState.value = customers
         if (persistLocally) {
-            withContext(Dispatchers.IO) {
+            val persistBlock: suspend () -> Unit = {
                 customerDbFileStore.saveCustomersToFile(customers)
                 val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
                 val snapshotConfig = SheetConfig(
@@ -1023,6 +1141,12 @@ class CustomerViewModel(
                     )
                 )
                 sheetStore.saveSyncSnapshot(snapshotConfig, customers)
+            }
+            if (customers.size <= 5_000) {
+                withContext(Dispatchers.IO) { persistBlock() }
+            } else {
+                // Persist huge 40k-row CSV in background IO so UI actions never lag
+                viewModelScope.launch(Dispatchers.IO) { persistBlock() }
             }
         }
         withContext(Dispatchers.Default) {
@@ -1192,7 +1316,7 @@ class CustomerViewModel(
             }
             sqlRepo.fetchCustomersFromSql(
                 config = cfg,
-                pageSize = 2_000,
+                pageSize = 5_000,
                 maxTotal = 100_000,
                 onPageLoaded = { loaded ->
                     transientState.update {
@@ -1217,6 +1341,7 @@ class CustomerViewModel(
                         }
                         return@launch
                     }
+                    lastCustomerDeltaSyncMs = (System.currentTimeMillis() - 5_000L).coerceAtLeast(0L)
                     applyLoadedCustomers(sqlCustomers, sourceLabel = "SQL Online")
                     if (sqlCustomers.size <= 5_000) {
                         customerDbFileStore.saveCustomersToFile(sqlCustomers)
@@ -1273,7 +1398,7 @@ class CustomerViewModel(
                                 customers = customers,
                                 chatMessages = chats,
                                 includeAccounts = true,
-                                sourceComment = "Database Online TOPCER v2.0 (${customers.size} TO)"
+                                sourceComment = "Database Online TOPCER v2.1 (${customers.size} TO)"
                             )
                         }
                     } ?: throw IllegalStateException("Tidak dapat menulis file .sql.")
@@ -1474,21 +1599,54 @@ class CustomerViewModel(
                 return@launch
             }
 
-            sqlRepo.touchUserPresenceInSql(sqlCfg, currentUser.id)
-            sqlRepo.fetchUsersFromSql(sqlCfg).onSuccess { remoteUsers ->
-                if (remoteUsers.isNotEmpty()) persistUsersLocally(remoteUsers)
+            val loc = filterCriteria.value.userLocation
+            val wsId = CustomerUiState.DEFAULT_WORKSPACE_ID
+            val (_, usersRes, chatRes, cfgRes) = coroutineScope {
+                val pDef = async { sqlRepo.touchUserPresenceInSql(sqlCfg, currentUser.id, loc?.first, loc?.second) }
+                val uDef = async { sqlRepo.fetchUsersFromSql(sqlCfg) }
+                val cDef = async { sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId) }
+                val sDef = async { sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId) }
+                QuadResult(pDef.await(), uDef.await(), cDef.await(), sDef.await())
             }
-            sqlRepo.fetchChatMessagesFromSql(sqlCfg, CustomerUiState.DEFAULT_WORKSPACE_ID).onSuccess { msgs ->
-                chatStore.saveMessages(msgs)
+            usersRes.onSuccess { remoteUsers ->
+                if (remoteUsers.isNotEmpty()) persistUsersLocallyIfChanged(remoteUsers)
             }
-            sqlRepo.fetchChatSettingsFromSql(sqlCfg, CustomerUiState.DEFAULT_WORKSPACE_ID).onSuccess { cfg ->
-                chatStore.saveChatConfig(cfg)
+            chatRes.onSuccess { msgs ->
+                processSyncedChatMessages(msgs, currentUser = currentUser, isInitialLoad = false)
             }
+            cfgRes.onSuccess { cfg -> chatStore.saveChatConfig(cfg) }
 
             if (uiState.value.isAdmin) {
                 syncAllToOnlineSqlInternal()
             } else {
-                pullCustomersFromOnlineSql()
+                val localCount = rawCustomersState.value.size
+                val remoteCount = sqlRepo.fetchCustomerCountFromSql(sqlCfg).getOrNull()
+                if (remoteCount != null && remoteCount == localCount && localCount > 0) {
+                    val nowMarker = System.currentTimeMillis()
+                    sqlRepo.fetchModifiedCustomersFromSql(sqlCfg, sinceUpdatedMs = lastCustomerDeltaSyncMs).fold(
+                        onSuccess = { modified ->
+                            lastCustomerDeltaSyncMs = (nowMarker - 5_000L).coerceAtLeast(0L)
+                            val updatedList = if (modified.isNotEmpty()) {
+                                mergeCustomerUpdates(rawCustomersState.value, modified).also {
+                                    applyLoadedCustomers(it, sourceLabel = "SQL Online", persistLocally = true)
+                                }
+                            } else rawCustomersState.value
+                            val msg = if (modified.isNotEmpty()) {
+                                "Sinkron cepat: ${modified.size} perubahan TO diperbarui."
+                            } else {
+                                "Data sudah paling baru (${updatedList.size} TO)."
+                            }
+                            transientState.update {
+                                it.copy(syncState = SyncUiState.Success(msg), snackbarMessage = msg)
+                            }
+                        },
+                        onFailure = {
+                            pullCustomersFromOnlineSql()
+                        }
+                    )
+                } else {
+                    pullCustomersFromOnlineSql()
+                }
             }
         }
     }
@@ -1918,9 +2076,41 @@ class CustomerViewModel(
         }
     }
 
+    fun exportInspectedCustomersToUri(uri: Uri, asExcel: Boolean) {
+        if (!requireAdmin()) return
+        viewModelScope.launch {
+            val inspected = uiState.value.allCustomers.filter { it.isToCompleted }
+            if (inspected.isEmpty()) {
+                showSnackbar("Belum ada pelanggan TO yang sudah diperiksa untuk diekspor.")
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val content = if (asExcel) {
+                        CsvParser.exportInspectedCustomersToExcelXml(inspected)
+                    } else {
+                        CsvParser.exportInspectedCustomersToCsv(inspected)
+                    }
+                    getApplication<Application>().contentResolver
+                        .openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(content) }
+                        ?: throw IllegalStateException("Tidak dapat menulis file ekspor.")
+                }
+            }
+            result.fold(
+                onSuccess = {
+                    val fmt = if (asExcel) "Excel (.xls)" else "CSV (.csv)"
+                    showSnackbar("Laporan ${inspected.size} TO terperiksa diekspor ke $fmt.")
+                },
+                onFailure = { err ->
+                    showSnackbar(err.message ?: "Gagal mengekspor laporan pemeriksaan TO.")
+                }
+            )
+        }
+    }
+
     fun quickMarkInspectedToday(customer: Customer) {
         if (!requireAdmin() || !requireOnline()) return
-        markCustomerInspectionStatus(
+        submitCustomerInspection(
             customer = customer,
             status = ToInspectionStatus.SUDAH_PERIKSA,
             reason = "Diperiksa oleh Admin"
@@ -1933,8 +2123,29 @@ class CustomerViewModel(
         reason: String,
         onDone: (Customer) -> Unit = {}
     ) {
+        submitCustomerInspection(
+            customer = customer,
+            status = status,
+            reason = reason,
+            onDone = onDone
+        )
+    }
+
+    fun submitCustomerInspection(
+        customer: Customer,
+        status: ToInspectionStatus,
+        reason: String,
+        inspectionPhotoUri: Uri? = null,
+        saveAsLocationPhoto: Boolean = true,
+        correctedGpsLatLng: Pair<Double, Double>? = null,
+        onDone: (Customer) -> Unit = {}
+    ) {
         if (!requireOnline()) return
         val actor = uiState.value.currentUser ?: return
+        if (!canEditInspection(customer, actor)) {
+            showSnackbar("Hasil pemeriksaan sudah tersimpan. Hanya Admin yang dapat mengedit hasil pemeriksaan.")
+            return
+        }
         val cleanReason = reason.trim()
         if (status == ToInspectionStatus.ALASAN_LAIN && cleanReason.isBlank()) {
             showSnackbar("Isi alasan terlebih dahulu untuk pilihan Alasan Lain.")
@@ -1952,16 +2163,73 @@ class CustomerViewModel(
         } else {
             ""
         }
-        val updated = customer.copy(
-            inspectionStatus = if (status == ToInspectionStatus.BELUM_DIPERIKSA) "" else status.name,
-            inspectionReason = effectiveReason,
-            inspectedBy = if (status == ToInspectionStatus.BELUM_DIPERIKSA) "" else actor.fullName,
-            inspectedAtMs = if (status == ToInspectionStatus.BELUM_DIPERIKSA) 0L else nowMs,
-            tanggalTerakhirDiperiksa = today
-        )
 
         viewModelScope.launch {
             transientState.update { it.copy(isSavingMutation = true) }
+
+            val deviceLoc = filterCriteria.value.userLocation
+            val photoLat = correctedGpsLatLng?.first ?: deviceLoc?.first ?: customer.latitude
+            val photoLng = correctedGpsLatLng?.second ?: deviceLoc?.second ?: customer.longitude
+
+            var nextInspectionPhotoUrl = if (status == ToInspectionStatus.BELUM_DIPERIKSA) "" else customer.inspectionPhotoUrl
+            var nextPhotoTs = if (status == ToInspectionStatus.BELUM_DIPERIKSA) 0L else customer.inspectionPhotoTimestampMs
+            var nextPhotoLat = if (status == ToInspectionStatus.BELUM_DIPERIKSA) null else customer.inspectionPhotoLat
+            var nextPhotoLng = if (status == ToInspectionStatus.BELUM_DIPERIKSA) null else customer.inspectionPhotoLng
+            var nextHousePhotoUrl = customer.housePhotoUrl
+
+            if (inspectionPhotoUri != null && status.isCompleted) {
+                val stampRes = ImageStorageHelper.encodeStampedInspectionImageToDataUri(
+                    context = getApplication(),
+                    sourceUri = inspectionPhotoUri,
+                    latitude = photoLat,
+                    longitude = photoLng,
+                    timestampMs = nowMs,
+                    tagTitle = "PERIKSA: ${status.label}"
+                )
+                if (stampRes.isFailure) {
+                    transientState.update {
+                        it.copy(
+                            isSavingMutation = false,
+                            snackbarMessage = stampRes.exceptionOrNull()?.message ?: "Gagal memproses foto pemeriksaan."
+                        )
+                    }
+                    return@launch
+                }
+                val stamped = stampRes.getOrThrow()
+                nextInspectionPhotoUrl = stamped.dataUri
+                nextPhotoTs = stamped.timestampMs
+                nextPhotoLat = stamped.latitude
+                nextPhotoLng = stamped.longitude
+                if (saveAsLocationPhoto) {
+                    nextHousePhotoUrl = stamped.dataUri
+                }
+            }
+
+            val nextLat = correctedGpsLatLng?.first ?: customer.latitude
+            val nextLng = correctedGpsLatLng?.second ?: customer.longitude
+            val nextMapsUrl = if (correctedGpsLatLng != null) {
+                String.format(Locale.US, "https://www.google.com/maps/search/?api=1&query=%.6f,%.6f", correctedGpsLatLng.first, correctedGpsLatLng.second)
+            } else {
+                customer.mapsUrl
+            }
+
+            val updated = customer.copy(
+                inspectionStatus = if (status == ToInspectionStatus.BELUM_DIPERIKSA) "" else status.name,
+                inspectionReason = effectiveReason,
+                inspectedBy = if (status == ToInspectionStatus.BELUM_DIPERIKSA) "" else actor.fullName,
+                inspectedAtMs = if (status == ToInspectionStatus.BELUM_DIPERIKSA) 0L else nowMs,
+                tanggalTerakhirDiperiksa = today,
+                inspectionPhotoUrl = nextInspectionPhotoUrl,
+                inspectionPhotoTimestampMs = nextPhotoTs,
+                inspectionPhotoLat = nextPhotoLat,
+                inspectionPhotoLng = nextPhotoLng,
+                housePhotoUrl = nextHousePhotoUrl,
+                latitude = nextLat,
+                longitude = nextLng,
+                mapsUrl = nextMapsUrl,
+                gpsCorrected = customer.gpsCorrected || (correctedGpsLatLng != null)
+            )
+
             val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
             if (sqlCfg.isConfigured) {
                 val sqlRes = sqlRepo.upsertCustomer(sqlCfg, updated)
@@ -1970,7 +2238,7 @@ class CustomerViewModel(
                         it.copy(
                             isSavingMutation = false,
                             snackbarMessage = sqlRes.exceptionOrNull()?.localizedMessage
-                                ?: "Gagal memperbarui status TO ke Database SQL."
+                                ?: "Gagal sinkron status TO ke Database SQL."
                         )
                     }
                     return@launch
@@ -1984,10 +2252,7 @@ class CustomerViewModel(
             } else {
                 current + updated
             }
-            applyLoadedCustomers(nextList, sourceLabel = "Petugas")
-            if (nextList.size <= 5_000) {
-                customerDbFileStore.saveCustomersToFile(nextList)
-            }
+            applyLoadedCustomers(nextList, sourceLabel = "Petugas", persistLocally = true)
 
             if (status.isCompleted) {
                 val idPel = updated.idPelanggan.ifBlank { updated.id }
@@ -2034,10 +2299,129 @@ class CustomerViewModel(
                     isSavingMutation = false,
                     selectedCustomer = if (it.selectedCustomer?.id == updated.id) updated else it.selectedCustomer,
                     snackbarMessage = if (status.isCompleted) {
-                        "TO ditandai ${status.label} & notifikasi dikirim ke Admin."
+                        "Hasil pemeriksaan ${updated.name} tersimpan & otomatis tersinkron ke SQL."
                     } else {
-                        "Status TO dikembalikan ke Belum Diperiksa."
+                        "Status TO dikembalikan ke Belum Diperiksa & disinkronkan."
                     }
+                )
+            }
+            onDone(updated)
+        }
+    }
+
+    fun addCameraLocationPhotoAfterInspection(
+        customer: Customer,
+        photoUri: Uri,
+        onDone: (Customer) -> Unit = {}
+    ) {
+        if (!requireOnline()) return
+        viewModelScope.launch {
+            transientState.update { it.copy(isSavingMutation = true) }
+            val nowMs = System.currentTimeMillis()
+            val gps = filterCriteria.value.userLocation
+                ?: LocationAndIntentHelper.fetchCurrentLocation(getApplication())
+            val stampRes = ImageStorageHelper.encodeStampedInspectionImageToDataUri(
+                context = getApplication(),
+                sourceUri = photoUri,
+                latitude = gps?.first ?: customer.latitude,
+                longitude = gps?.second ?: customer.longitude,
+                timestampMs = nowMs,
+                tagTitle = "FOTO LOKASI TO"
+            )
+            if (stampRes.isFailure) {
+                transientState.update {
+                    it.copy(
+                        isSavingMutation = false,
+                        snackbarMessage = stampRes.exceptionOrNull()?.message ?: "Gagal memproses foto lokasi kamera."
+                    )
+                }
+                return@launch
+            }
+            val stamped = stampRes.getOrThrow()
+            val updated = customer.copy(
+                housePhotoUrl = stamped.dataUri,
+                inspectionPhotoUrl = customer.inspectionPhotoUrl.ifBlank { stamped.dataUri },
+                inspectionPhotoTimestampMs = if (customer.inspectionPhotoTimestampMs > 0L) customer.inspectionPhotoTimestampMs else stamped.timestampMs,
+                inspectionPhotoLat = customer.inspectionPhotoLat ?: stamped.latitude,
+                inspectionPhotoLng = customer.inspectionPhotoLng ?: stamped.longitude
+            )
+            val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+            if (sqlCfg.isConfigured) {
+                val sqlRes = sqlRepo.upsertCustomer(sqlCfg, updated)
+                if (sqlRes.isFailure) {
+                    transientState.update {
+                        it.copy(
+                            isSavingMutation = false,
+                            snackbarMessage = sqlRes.exceptionOrNull()?.localizedMessage
+                                ?: "Gagal sinkron foto lokasi ke Database SQL."
+                        )
+                    }
+                    return@launch
+                }
+            }
+            val current = rawCustomersState.value
+            val idx = current.indexOfFirst { it.id == updated.id }
+            val nextList = if (idx >= 0) current.toMutableList().apply { set(idx, updated) } else current + updated
+            applyLoadedCustomers(nextList, sourceLabel = "Foto Lokasi", persistLocally = true)
+            transientState.update {
+                it.copy(
+                    isSavingMutation = false,
+                    selectedCustomer = if (it.selectedCustomer?.id == updated.id) updated else it.selectedCustomer,
+                    snackbarMessage = "Foto lokasi kamera (Geotag & Timestamp) disimpan & disinkronkan ke SQL."
+                )
+            }
+            onDone(updated)
+        }
+    }
+
+    fun correctCustomerGpsTagging(
+        customer: Customer,
+        newLat: Double,
+        newLng: Double,
+        onDone: (Customer) -> Unit = {}
+    ) {
+        if (!requireOnline()) return
+        if (newLat !in -90.0..90.0 || newLng !in -180.0..180.0 || (newLat == 0.0 && newLng == 0.0)) {
+            showSnackbar("Koordinat GPS koreksi tidak valid.")
+            return
+        }
+        viewModelScope.launch {
+            transientState.update { it.copy(isSavingMutation = true) }
+            val newMapsUrl = String.format(
+                Locale.US,
+                "https://www.google.com/maps/search/?api=1&query=%.6f,%.6f",
+                newLat,
+                newLng
+            )
+            val updated = customer.copy(
+                latitude = newLat,
+                longitude = newLng,
+                mapsUrl = newMapsUrl,
+                gpsCorrected = true
+            )
+            val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+            if (sqlCfg.isConfigured) {
+                val sqlRes = sqlRepo.upsertCustomer(sqlCfg, updated)
+                if (sqlRes.isFailure) {
+                    transientState.update {
+                        it.copy(
+                            isSavingMutation = false,
+                            snackbarMessage = sqlRes.exceptionOrNull()?.localizedMessage
+                                ?: "Gagal sinkron koreksi GPS ke Database SQL."
+                        )
+                    }
+                    return@launch
+                }
+            }
+            val current = rawCustomersState.value
+            val idx = current.indexOfFirst { it.id == updated.id }
+            val nextList = if (idx >= 0) current.toMutableList().apply { set(idx, updated) } else current + updated
+            applyLoadedCustomers(nextList, sourceLabel = "Koreksi GPS", persistLocally = true)
+            transientState.update {
+                it.copy(
+                    isSavingMutation = false,
+                    selectedCustomer = if (it.selectedCustomer?.id == updated.id) updated else it.selectedCustomer,
+                    snackbarMessage = "Tagging GPS pelanggan dikoreksi & disinkronkan ke SQL."
                 )
             }
             onDone(updated)
@@ -2190,7 +2574,48 @@ class CustomerViewModel(
         viewModelScope.launch {
             val loc = LocationAndIntentHelper.fetchCurrentLocation(getApplication())
             if (loc != null) {
-                filterCriteria.update { it.copy(userLocation = loc) }
+                updateCurrentUserGpsLocation(loc.first, loc.second, pushToSqlNow = true)
+            }
+        }
+    }
+
+    fun updateCurrentUserGpsLocation(
+        latitude: Double,
+        longitude: Double,
+        pushToSqlNow: Boolean = false
+    ) {
+        if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0 || (latitude == 0.0 && longitude == 0.0)) return
+        val prev = filterCriteria.value.userLocation
+        val movedKm = if (prev != null) {
+            LocationAndIntentHelper.distanceKm(prev.first, prev.second, latitude, longitude)
+        } else Double.MAX_VALUE
+
+        if (prev == null || movedKm >= 0.005) {
+            filterCriteria.update { it.copy(userLocation = latitude to longitude) }
+        }
+
+        val currentUser = uiState.value.currentUser ?: return
+        val nowMs = System.currentTimeMillis()
+        val prevPushed = lastPushedGpsCoords
+        val movedFromPushedKm = if (prevPushed != null) {
+            LocationAndIntentHelper.distanceKm(prevPushed.first, prevPushed.second, latitude, longitude)
+        } else Double.MAX_VALUE
+
+        if (pushToSqlNow || movedFromPushedKm >= 0.012 || (nowMs - lastGpsPushMs) >= 12_000L) {
+            lastGpsPushMs = nowMs
+            lastPushedGpsCoords = latitude to longitude
+            viewModelScope.launch {
+                val updatedUser = currentUser.copy(
+                    latitude = latitude,
+                    longitude = longitude,
+                    locationUpdatedAtMs = nowMs,
+                    lastSeenEpochMs = nowMs
+                )
+                persistUsersLocallyIfChanged(upsertUserInList(accountDbStore.accountsFlow.value, updatedUser))
+                val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+                if (sqlCfg.isConfigured && networkMonitor.checkConnectivityNow()) {
+                    sqlRepo.touchUserPresenceInSql(sqlCfg, currentUser.id, latitude, longitude)
+                }
             }
         }
     }
@@ -2202,12 +2627,13 @@ class CustomerViewModel(
         isQuestion: Boolean,
         referencedCustomer: Customer?,
         replyTo: ChatMessage? = null,
-        imageUri: Uri? = null
+        imageUri: Uri? = null,
+        fileUri: Uri? = null
     ) {
         if (!requireOnline()) return
         val sender = uiState.value.currentUser ?: return
         val cleanText = rawText.trim()
-        if (cleanText.isBlank() && imageUri == null) return
+        if (cleanText.isBlank() && imageUri == null && fileUri == null) return
 
         if (uiState.value.chatConfig.isChatDisabled && sender.role != UserRole.ADMIN) {
             showSnackbar("Chat sedang dinonaktifkan sementara oleh Admin.")
@@ -2238,9 +2664,29 @@ class CustomerViewModel(
                 ""
             }
 
+            val encodedFile = if (fileUri != null) {
+                transientState.update { it.copy(isSavingMutation = true) }
+                val res = FileAttachmentHelper.encodeAttachmentToDataUri(
+                    context = getApplication(),
+                    uri = fileUri
+                )
+                transientState.update { it.copy(isSavingMutation = false) }
+                if (res.isFailure) {
+                    showSnackbar(res.exceptionOrNull()?.message ?: "Gagal memproses file lampiran (maks. 10 MB).")
+                    return@launch
+                }
+                res.getOrThrow()
+            } else null
+
             val now = System.currentTimeMillis()
             val quotedReplyPreview = replyTo?.let { r ->
-                r.message.ifBlank { if (r.imageUrl.isNotBlank()) "📷 Foto" else "" }.take(120)
+                r.message.ifBlank {
+                    when {
+                        r.hasFileAttachment -> "📎 ${r.fileName}"
+                        r.imageUrl.isNotBlank() -> "📷 Foto"
+                        else -> ""
+                    }
+                }.take(120)
             }.orEmpty()
             val message = ChatMessage(
                 id = "msg-$now-${sender.id.take(8)}",
@@ -2259,19 +2705,29 @@ class CustomerViewModel(
                 replyToSenderUsername = replyTo?.senderUsername.orEmpty(),
                 replyToText = quotedReplyPreview,
                 mentionedUsernames = parsedMentions,
-                timestampMs = now
+                timestampMs = now,
+                fileName = encodedFile?.fileName.orEmpty(),
+                fileMimeType = encodedFile?.mimeType.orEmpty(),
+                fileSizeBytes = encodedFile?.sizeBytes ?: 0L,
+                fileDataUrl = encodedFile?.dataUrl.orEmpty()
             )
 
+            // Optimistic local append for instant zero-delay feedback
             observedChatMessageIds = observedChatMessageIds + message.id
             val updatedMessages = chatStore.messagesFlow.value + message
             chatStore.saveMessages(updatedMessages)
 
             val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
             if (sqlCfg.isConfigured) {
-                sqlRepo.upsertChatMessage(sqlCfg, CustomerUiState.DEFAULT_WORKSPACE_ID, message).onFailure { err ->
+                val pushRes = withContext(Dispatchers.IO) {
+                    sqlRepo.upsertChatMessage(sqlCfg, CustomerUiState.DEFAULT_WORKSPACE_ID, message)
+                }
+                pushRes.onFailure { err ->
                     showSnackbar(err.localizedMessage ?: "Gagal mengirim pesan ke Database SQL Online.")
                 }
-                sqlRepo.touchUserPresenceInSql(sqlCfg, sender.id)
+                launch(Dispatchers.IO) {
+                    sqlRepo.touchUserPresenceInSql(sqlCfg, sender.id)
+                }
             }
         }
     }
@@ -2341,16 +2797,21 @@ class CustomerViewModel(
             transientState.update { it.copy(presenceNowMs = System.currentTimeMillis()) }
             val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
             if (sqlCfg.isConfigured) {
-                sqlRepo.touchUserPresenceInSql(sqlCfg, currentUser.id)
-                sqlRepo.fetchUsersFromSql(sqlCfg).onSuccess { remoteUsers ->
-                    if (remoteUsers.isNotEmpty()) persistUsersLocally(remoteUsers)
+                val wsId = CustomerUiState.DEFAULT_WORKSPACE_ID
+                val (_, usersRes, chatRes, cfgRes) = coroutineScope {
+                    val pDef = async { sqlRepo.touchUserPresenceInSql(sqlCfg, currentUser.id) }
+                    val uDef = async { sqlRepo.fetchUsersFromSql(sqlCfg) }
+                    val cDef = async { sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId) }
+                    val sDef = async { sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId) }
+                    QuadResult(pDef.await(), uDef.await(), cDef.await(), sDef.await())
                 }
-                sqlRepo.fetchChatMessagesFromSql(sqlCfg, CustomerUiState.DEFAULT_WORKSPACE_ID).onSuccess { msgs ->
+                usersRes.onSuccess { remoteUsers ->
+                    if (remoteUsers.isNotEmpty()) persistUsersLocallyIfChanged(remoteUsers)
+                }
+                chatRes.onSuccess { msgs ->
                     processSyncedChatMessages(msgs, currentUser = currentUser, isInitialLoad = !hasInitializedChatBaseline)
                 }
-                sqlRepo.fetchChatSettingsFromSql(sqlCfg, CustomerUiState.DEFAULT_WORKSPACE_ID).onSuccess { cfg ->
-                    chatStore.saveChatConfig(cfg)
-                }
+                cfgRes.onSuccess { cfg -> chatStore.saveChatConfig(cfg) }
             }
         }
     }
@@ -2379,32 +2840,46 @@ class CustomerViewModel(
                     msg.senderId != currentUser.id &&
                     !msg.senderUsername.equals(currentUser.username, ignoreCase = true)
             }
-            if (newMessages.isNotEmpty()) {
-                val latest = newMessages.last()
-                val myUsername = currentUser.username.trim().lowercase(Locale.US)
-                val isMentionOrReply = newMessages.any { m ->
-                    m.mentionedUsernames.any { it.equals(myUsername, ignoreCase = true) } ||
-                        m.message.contains("@$myUsername", ignoreCase = true) ||
-                        m.replyToSenderUsername.equals(myUsername, ignoreCase = true)
-                }
-                if (!isChatScreenVisible) {
-                    transientState.update {
-                        it.copy(unreadChatCount = (it.unreadChatCount + newMessages.size).coerceAtMost(99))
-                    }
-                    ToNotificationHelper.showNewChatNotification(
-                        context = getApplication(),
-                        senderName = latest.senderName,
-                        messageText = latest.message.ifBlank {
-                            if (latest.imageUrl.isNotBlank()) "📷 Mengirim foto" else "Pesan baru"
-                        },
-                        isMentionOrReply = isMentionOrReply
-                    )
-                }
-            }
+            notifyIncomingChatMessages(newMessages, currentUser)
         }
         hasInitializedChatBaseline = true
         observedChatMessageIds = currentIds
         chatStore.saveMessages(remoteMsgs)
+    }
+
+    private fun notifyIncomingChatMessages(
+        newMessages: List<ChatMessage>,
+        currentUser: UserAccount
+    ) {
+        if (newMessages.isEmpty()) return
+        val latest = newMessages.last()
+        val myUsername = currentUser.username.trim().lowercase(Locale.US)
+        val isMentionOrReply = newMessages.any { m ->
+            m.mentionedUsernames.any { it.equals(myUsername, ignoreCase = true) } ||
+                m.message.contains("@$myUsername", ignoreCase = true) ||
+                m.replyToSenderUsername.equals(myUsername, ignoreCase = true)
+        }
+        val previewBody = latest.message.ifBlank {
+            when {
+                latest.hasFileAttachment -> "📎 Mengirim file: ${latest.fileName}"
+                latest.imageUrl.isNotBlank() -> "📷 Mengirim foto"
+                else -> "Pesan baru"
+            }
+        }
+        if (!isChatScreenVisible) {
+            transientState.update {
+                it.copy(
+                    unreadChatCount = (it.unreadChatCount + newMessages.size).coerceAtMost(99),
+                    snackbarMessage = "💬 ${latest.senderName}: ${previewBody.take(70)}"
+                )
+            }
+            ToNotificationHelper.showNewChatNotification(
+                context = getApplication(),
+                senderName = latest.senderName,
+                messageText = previewBody,
+                isMentionOrReply = isMentionOrReply
+            )
+        }
     }
 
     private suspend fun syncAdminInspectionNotifications(
@@ -2436,7 +2911,69 @@ class CustomerViewModel(
         }
     }
 
-    private fun startOnlineSyncLoop() {
+    /**
+     * Near-instant incremental chat polling (1.5s when Chat tab is active, 3.5s in background tabs)
+     * transferring zero payload when no new messages exist.
+     */
+    private fun startFastChatSyncLoop() {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(if (isChatScreenVisible) 1_500L else 3_500L)
+                val user = uiState.value.currentUser ?: continue
+                if (!networkMonitor.checkConnectivityNow()) continue
+                val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
+                if (!sqlCfg.isConfigured) continue
+
+                val existingMsgs = chatStore.messagesFlow.value
+                val maxKnownTs = existingMsgs.maxOfOrNull { it.timestampMs } ?: 0L
+                val wsId = CustomerUiState.DEFAULT_WORKSPACE_ID
+
+                sqlRepo.fetchChatDeltaAndSettingsFromSql(
+                    config = sqlCfg,
+                    workspaceId = wsId,
+                    afterTimestampMs = maxKnownTs
+                ).onSuccess { delta ->
+                    delta.chatSettings?.let { cfg ->
+                        if (cfg != chatStore.chatConfigFlow.value) {
+                            chatStore.saveChatConfig(cfg)
+                        }
+                    }
+
+                    if (delta.remoteTotalCount == 0 && existingMsgs.isNotEmpty()) {
+                        observedChatMessageIds = emptySet()
+                        hasInitializedChatBaseline = true
+                        chatStore.saveMessages(emptyList())
+                        transientState.update { it.copy(unreadChatCount = 0) }
+                        return@onSuccess
+                    }
+
+                    if (delta.newMessages.isNotEmpty()) {
+                        val existingById = existingMsgs.associateBy { it.id }
+                        val trulyNew = delta.newMessages.filter { it.id !in existingById }
+                        if (trulyNew.isNotEmpty()) {
+                            val merged = (existingMsgs + trulyNew)
+                                .distinctBy { it.id }
+                                .sortedBy { it.timestampMs }
+                                .takeLast(300)
+                            val unseenFromOthers = trulyNew.filter { msg ->
+                                msg.id !in observedChatMessageIds &&
+                                    msg.senderId != user.id &&
+                                    !msg.senderUsername.equals(user.username, ignoreCase = true)
+                            }
+                            if (hasInitializedChatBaseline) {
+                                notifyIncomingChatMessages(unseenFromOthers, user)
+                            }
+                            hasInitializedChatBaseline = true
+                            observedChatMessageIds = merged.map { it.id }.toSet()
+                            chatStore.saveMessages(merged)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startOnlinePresenceSyncLoop() {
         viewModelScope.launch {
             while (isActive) {
                 delay(8_000L)
@@ -2448,41 +2985,34 @@ class CustomerViewModel(
                 val sqlCfg = sqlPrefsStore.sqlConfigFlow.first()
                 if (!sqlCfg.isConfigured) continue
 
-                sqlRepo.touchUserPresenceInSql(sqlCfg, user.id)
-                sqlRepo.fetchUsersFromSql(sqlCfg).onSuccess { remoteUsers ->
-                    if (remoteUsers.isNotEmpty()) persistUsersLocally(remoteUsers)
-                }
-                sqlRepo.fetchChatMessagesFromSql(sqlCfg, CustomerUiState.DEFAULT_WORKSPACE_ID).onSuccess { msgs ->
-                    processSyncedChatMessages(msgs, currentUser = user, isInitialLoad = !hasInitializedChatBaseline)
-                }
-                sqlRepo.fetchChatSettingsFromSql(sqlCfg, CustomerUiState.DEFAULT_WORKSPACE_ID).onSuccess { cfg ->
-                    chatStore.saveChatConfig(cfg)
-                }
-                if (user.role == UserRole.ADMIN) {
-                    syncAdminInspectionNotifications(sqlCfg, isInitialLoad = false)
-                }
-
-                // Lightweight customer count check to detect remote additions by Admin on other devices
-                if (!transientState.value.isLoadingLargeDataset && !transientState.value.isSavingMutation) {
-                    sqlRepo.fetchCustomerCountFromSql(sqlCfg).onSuccess { remoteCount ->
-                        if (remoteCount > 0 && remoteCount != rawCustomersState.value.size) {
-                            sqlRepo.fetchCustomersFromSql(sqlCfg, pageSize = 2_000, maxTotal = 100_000)
-                                .onSuccess { refreshed ->
-                                    if (refreshed.isNotEmpty()) {
-                                        applyLoadedCustomers(refreshed, sourceLabel = "SQL Online")
-                                        sqlPrefsStore.saveSyncStats(
-                                            adminsCount = uiState.value.totalAdminsCount,
-                                            usersCount = uiState.value.users.size,
-                                            customersCount = refreshed.size,
-                                            statusMessage = "SQL Online tersinkron (${refreshed.size} TO)"
-                                        )
-                                    }
-                                }
+                val loc = filterCriteria.value.userLocation
+                coroutineScope {
+                    val touchDef = async {
+                        sqlRepo.touchUserPresenceInSql(sqlCfg, user.id, loc?.first, loc?.second)
+                    }
+                    val usersDef = async {
+                        sqlRepo.fetchUsersFromSql(sqlCfg)
+                    }
+                    val notifDef = async {
+                        if (user.role == UserRole.ADMIN) {
+                            syncAdminInspectionNotifications(sqlCfg, isInitialLoad = false)
                         }
                     }
+                    touchDef.await()
+                    usersDef.await().onSuccess { remoteUsers ->
+                        if (remoteUsers.isNotEmpty()) persistUsersLocallyIfChanged(remoteUsers)
+                    }
+                    notifDef.await()
                 }
             }
         }
+    }
+
+    private suspend fun persistUsersLocallyIfChanged(users: List<UserAccount>) {
+        val sorted = users.sortedBy { it.fullName.lowercase() }
+        if (accountDbStore.accountsFlow.value == sorted) return
+        accountDbStore.saveAccounts(sorted)
+        authStore.saveUsers(sorted)
     }
 
     private suspend fun persistUsersLocally(users: List<UserAccount>) {
@@ -2587,5 +3117,17 @@ class CustomerViewModel(
     companion object {
         private val USERNAME_REGEX = Regex("^[a-zA-Z0-9._-]{3,32}$")
         private val MENTION_REGEX = Regex("@([a-zA-Z0-9._-]{3,32})")
+
+        fun canEditInspection(customer: Customer, user: UserAccount?): Boolean {
+            if (!customer.isToCompleted) return true
+            return user?.role == UserRole.ADMIN
+        }
     }
 }
+
+private data class QuadResult<A, B, C, D>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D
+)

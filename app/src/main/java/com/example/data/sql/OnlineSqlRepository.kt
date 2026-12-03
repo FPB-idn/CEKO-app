@@ -11,6 +11,9 @@ import com.example.util.PasswordHasher
 import java.io.BufferedWriter
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -23,12 +26,14 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 data class SqlUserRecord(
     val uid: String,
@@ -43,13 +48,22 @@ data class SqlUserRecord(
     val lastSeenMs: Long,
     val createdAtMs: Long,
     val updatedAtMs: Long,
-    val grantedBy: String = ""
+    val grantedBy: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val locationUpdatedAtMs: Long = 0L
 )
 
 data class SqlSyncCounts(
     val adminsCount: Int,
     val usersCount: Int,
     val customersCount: Int
+)
+
+data class ChatDeltaSyncResult(
+    val remoteTotalCount: Int,
+    val newMessages: List<ChatMessage>,
+    val chatSettings: ChatCommunityState?
 )
 
 /**
@@ -64,10 +78,15 @@ class OnlineSqlRepository {
         isLenient = true
     }
 
+    @Volatile
+    private var schemaEnsuredForUrl: String? = null
+
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(75, TimeUnit.SECONDS)
         .build()
 
     fun normalizePipelineUrl(rawUrl: String): String {
@@ -88,7 +107,11 @@ class OnlineSqlRepository {
         }
     }
 
-    suspend fun ensureSchema(config: OnlineSqlConfig): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun ensureSchema(config: OnlineSqlConfig, force: Boolean = false): Result<Unit> = withContext(Dispatchers.IO) {
+        val targetUrl = config.endpointUrl.trim()
+        if (!force && schemaEnsuredForUrl == targetUrl && targetUrl.isNotBlank()) {
+            return@withContext Result.success(Unit)
+        }
         runCatching {
             val stmts = listOf(
                 SqlStatement(CREATE_ADMINS_TABLE_SQL),
@@ -102,28 +125,46 @@ class OnlineSqlRepository {
                 SqlStatement("CREATE INDEX IF NOT EXISTS idx_customers_idpel ON customers(id_pelanggan);"),
                 SqlStatement("CREATE INDEX IF NOT EXISTS idx_customers_dlpd ON customers(kategori_dlpd);"),
                 SqlStatement("CREATE INDEX IF NOT EXISTS idx_customers_gardu ON customers(gardu);"),
+                SqlStatement("CREATE INDEX IF NOT EXISTS idx_customers_updated_at ON customers(updated_at_ms);"),
+                SqlStatement("CREATE INDEX IF NOT EXISTS idx_chat_ws_ts ON chat_messages(workspace_id, timestamp_ms);"),
                 SqlStatement("CREATE INDEX IF NOT EXISTS idx_admin_notif_ws ON admin_notifications(workspace_id, created_at_ms);")
             )
             executePipeline(config, stmts)
             // Safe idempotent migrations for pre-existing tables
             val migrations = listOf(
                 "ALTER TABLE users ADD COLUMN password_hash TEXT DEFAULT '';",
+                "ALTER TABLE users ADD COLUMN latitude REAL;",
+                "ALTER TABLE users ADD COLUMN longitude REAL;",
+                "ALTER TABLE users ADD COLUMN location_updated_at_ms INTEGER NOT NULL DEFAULT 0;",
                 "ALTER TABLE customers ADD COLUMN inspection_status TEXT DEFAULT '';",
                 "ALTER TABLE customers ADD COLUMN inspection_reason TEXT DEFAULT '';",
                 "ALTER TABLE customers ADD COLUMN inspected_by TEXT DEFAULT '';",
                 "ALTER TABLE customers ADD COLUMN inspected_at_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE customers ADD COLUMN inspection_photo_url TEXT DEFAULT '';",
+                "ALTER TABLE customers ADD COLUMN inspection_photo_timestamp_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE customers ADD COLUMN inspection_photo_lat REAL;",
+                "ALTER TABLE customers ADD COLUMN inspection_photo_lng REAL;",
+                "ALTER TABLE customers ADD COLUMN gps_corrected INTEGER NOT NULL DEFAULT 0;",
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_message_id TEXT DEFAULT '';",
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_sender_name TEXT DEFAULT '';",
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_sender_username TEXT DEFAULT '';",
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_text TEXT DEFAULT '';",
                 "ALTER TABLE chat_messages ADD COLUMN mentioned_usernames TEXT DEFAULT '';",
-                "ALTER TABLE chat_messages ADD COLUMN image_url TEXT DEFAULT '';"
+                "ALTER TABLE chat_messages ADD COLUMN image_url TEXT DEFAULT '';",
+                "ALTER TABLE chat_messages ADD COLUMN file_name TEXT DEFAULT '';",
+                "ALTER TABLE chat_messages ADD COLUMN file_mime_type TEXT DEFAULT '';",
+                "ALTER TABLE chat_messages ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE chat_messages ADD COLUMN file_data_url TEXT DEFAULT '';"
             )
-            migrations.forEach { alterSql ->
-                runCatching {
-                    executePipeline(config, listOf(SqlStatement(alterSql)))
+            runCatching {
+                executePipeline(config, migrations.map { SqlStatement(it) })
+            }.onFailure {
+                // Fall back to sequential ignoring individual already-present column errors
+                migrations.forEach { alterSql ->
+                    runCatching { executePipeline(config, listOf(SqlStatement(alterSql))) }
                 }
             }
+            schemaEnsuredForUrl = targetUrl
             Unit
         }
     }
@@ -156,25 +197,32 @@ class OnlineSqlRepository {
             }
 
             if (adminStatements.isNotEmpty()) {
-                adminStatements.chunked(40).forEach { batch ->
+                adminStatements.chunked(60).forEach { batch ->
                     executePipeline(config, batch)
                 }
             }
 
             if (chatMessages.isNotEmpty()) {
-                chatMessages.chunked(80).forEach { chunk ->
+                chatMessages.chunked(60).forEach { chunk ->
                     executePipeline(config, chunk.map { buildUpsertChatMessageStatement(workspaceId, it) })
                 }
             }
 
             if (customers.isNotEmpty()) {
-                var uploaded = 0
+                val uploaded = AtomicInteger(0)
                 val total = customers.size
-                customers.chunked(120).forEach { chunk ->
-                    val custStmts = chunk.map { buildUpsertCustomerStatement(it) }
-                    executePipeline(config, custStmts)
-                    uploaded += chunk.size
-                    onProgress(uploaded, total)
+                val chunks = customers.chunked(350)
+                chunks.chunked(3).forEach { wave ->
+                    coroutineScope {
+                        wave.map { chunk ->
+                            async(Dispatchers.IO) {
+                                val custStmts = chunk.map { buildUpsertCustomerStatement(it) }
+                                executePipeline(config, custStmts)
+                                val doneNow = uploaded.addAndGet(chunk.size)
+                                onProgress(doneNow.coerceAtMost(total), total)
+                            }
+                        }.awaitAll()
+                    }
                 }
             }
 
@@ -281,75 +329,162 @@ class OnlineSqlRepository {
 
     suspend fun fetchCustomersFromSql(
         config: OnlineSqlConfig,
-        pageSize: Int = 2_000,
+        pageSize: Int = 5_000,
         maxTotal: Int = 100_000,
+        knownTotalCount: Int? = null,
         onPageLoaded: suspend (loadedSoFar: Int) -> Unit = {}
     ): Result<List<Customer>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 ensureSchema(config).getOrThrow()
+                val totalTarget = (knownTotalCount ?: fetchCustomerCountFromSql(config).getOrNull() ?: 0)
+                    .coerceAtMost(maxTotal)
+
+                if (totalTarget > pageSize) {
+                    val offsets = (0 until totalTarget step pageSize).toList()
+                    val all = ArrayList<Customer>(totalTarget)
+                    val loadedCounter = AtomicInteger(0)
+                    offsets.chunked(3).forEach { waveOffsets ->
+                        val pages = coroutineScope {
+                            waveOffsets.map { offset ->
+                                async(Dispatchers.IO) {
+                                    fetchCustomersPage(config, pageSize, offset).also { p ->
+                                        val soFar = loadedCounter.addAndGet(p.size)
+                                        onPageLoaded(soFar)
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                        pages.forEach { all.addAll(it) }
+                    }
+                    return@runCatching all
+                }
+
                 val all = ArrayList<Customer>()
                 var offset = 0
                 while (all.size < maxTotal) {
-                    val results = executePipeline(
-                        config,
-                        listOf(
-                            SqlStatement(
-                                sql = """
-                                SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
-                                       telepon, email, kategori_dlpd, sub_dlpd,
-                                       tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
-                                       inspection_status, inspection_reason, inspected_by, inspected_at_ms
-                                FROM customers
-                                ORDER BY id ASC
-                                LIMIT ? OFFSET ?
-                                """.trimIndent(),
-                                args = listOf(sqlInt(pageSize.toLong()), sqlInt(offset.toLong()))
-                            )
-                        )
-                    )
-                    val rows = results.firstOrNull()?.rows ?: emptyList()
-                    if (rows.isEmpty()) break
-
-                    val page = rows.mapNotNull { row ->
-                        val id = row.stringOrNull(0) ?: return@mapNotNull null
-                        val nama = row.stringOrNull(3).orEmpty().ifBlank { "Pelanggan TO" }
-                        val dlpd = row.stringOrNull(11).orEmpty().ifBlank { "Normal" }
-                        Customer(
-                            id = id,
-                            no = row.stringOrNull(1).orEmpty(),
-                            idPelanggan = row.stringOrNull(2).orEmpty(),
-                            name = nama,
-                            address = row.stringOrNull(4).orEmpty(),
-                            tarif = row.stringOrNull(5).orEmpty(),
-                            daya = row.stringOrNull(6).orEmpty(),
-                            gardu = row.stringOrNull(7).orEmpty(),
-                            tiang = row.stringOrNull(8).orEmpty(),
-                            phone = row.stringOrNull(9).orEmpty(),
-                            email = row.stringOrNull(10).orEmpty(),
-                            category = dlpd,
-                            kategoriDlpd = dlpd,
-                            subDlpd = row.stringOrNull(12).orEmpty(),
-                            tanggalTerakhirDiperiksa = row.stringOrNull(13).orEmpty(),
-                            latitude = row.doubleOrNull(14),
-                            longitude = row.doubleOrNull(15),
-                            mapsUrl = row.stringOrNull(16).orEmpty(),
-                            housePhotoUrl = row.stringOrNull(17).orEmpty(),
-                            notes = row.stringOrNull(18).orEmpty(),
-                            inspectionStatus = row.stringOrNull(19).orEmpty(),
-                            inspectionReason = row.stringOrNull(20).orEmpty(),
-                            inspectedBy = row.stringOrNull(21).orEmpty(),
-                            inspectedAtMs = row.longOrZero(22)
-                        )
-                    }
+                    val page = fetchCustomersPage(config, pageSize, offset)
+                    if (page.isEmpty()) break
                     all.addAll(page)
                     onPageLoaded(all.size)
-                    if (rows.size < pageSize) break
+                    if (page.size < pageSize) break
                     offset += pageSize
                 }
                 all
             }
         }
+
+    private fun fetchCustomersPage(
+        config: OnlineSqlConfig,
+        pageSize: Int,
+        offset: Int
+    ): List<Customer> {
+        val results = executePipeline(
+            config,
+            listOf(
+                SqlStatement(
+                    sql = """
+                    SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
+                           telepon, email, kategori_dlpd, sub_dlpd,
+                           tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
+                           inspection_status, inspection_reason, inspected_by, inspected_at_ms,
+                           inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
+                           inspection_photo_lng, gps_corrected
+                    FROM customers
+                    ORDER BY id ASC
+                    LIMIT ? OFFSET ?
+                    """.trimIndent(),
+                    args = listOf(sqlInt(pageSize.toLong()), sqlInt(offset.toLong()))
+                )
+            )
+        )
+        val rows = results.firstOrNull()?.rows ?: emptyList()
+        return rows.mapNotNull { mapCustomerRow(it) }
+    }
+
+    suspend fun fetchModifiedCustomersFromSql(
+        config: OnlineSqlConfig,
+        sinceUpdatedMs: Long = 0L
+    ): Result<List<Customer>> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureSchema(config).getOrThrow()
+            val stmt = if (sinceUpdatedMs > 0L) {
+                SqlStatement(
+                    sql = """
+                    SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
+                           telepon, email, kategori_dlpd, sub_dlpd,
+                           tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
+                           inspection_status, inspection_reason, inspected_by, inspected_at_ms,
+                           inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
+                           inspection_photo_lng, gps_corrected
+                    FROM customers
+                    WHERE updated_at_ms > ?
+                    ORDER BY updated_at_ms DESC
+                    LIMIT 5000
+                    """.trimIndent(),
+                    args = listOf(sqlInt(sinceUpdatedMs))
+                )
+            } else {
+                SqlStatement(
+                    sql = """
+                    SELECT id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
+                           telepon, email, kategori_dlpd, sub_dlpd,
+                           tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
+                           inspection_status, inspection_reason, inspected_by, inspected_at_ms,
+                           inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
+                           inspection_photo_lng, gps_corrected
+                    FROM customers
+                    WHERE inspection_status != ''
+                       OR gps_corrected != 0
+                       OR inspection_photo_url != ''
+                       OR inspected_at_ms > 0
+                    ORDER BY inspected_at_ms DESC
+                    LIMIT 5000
+                    """.trimIndent()
+                )
+            }
+            val results = executePipeline(config, listOf(stmt))
+            val rows = results.firstOrNull()?.rows ?: emptyList()
+            rows.mapNotNull { mapCustomerRow(it) }
+        }
+    }
+
+    private fun mapCustomerRow(row: SqlRow): Customer? {
+        val id = row.stringOrNull(0) ?: return null
+        val nama = row.stringOrNull(3).orEmpty().ifBlank { "Pelanggan TO" }
+        val dlpd = row.stringOrNull(11).orEmpty().ifBlank { "Normal" }
+        return Customer(
+            id = id,
+            no = row.stringOrNull(1).orEmpty(),
+            idPelanggan = row.stringOrNull(2).orEmpty(),
+            name = nama,
+            address = row.stringOrNull(4).orEmpty(),
+            tarif = row.stringOrNull(5).orEmpty(),
+            daya = row.stringOrNull(6).orEmpty(),
+            gardu = row.stringOrNull(7).orEmpty(),
+            tiang = row.stringOrNull(8).orEmpty(),
+            phone = row.stringOrNull(9).orEmpty(),
+            email = row.stringOrNull(10).orEmpty(),
+            category = dlpd,
+            kategoriDlpd = dlpd,
+            subDlpd = row.stringOrNull(12).orEmpty(),
+            tanggalTerakhirDiperiksa = row.stringOrNull(13).orEmpty(),
+            latitude = row.doubleOrNull(14),
+            longitude = row.doubleOrNull(15),
+            mapsUrl = row.stringOrNull(16).orEmpty(),
+            housePhotoUrl = row.stringOrNull(17).orEmpty(),
+            notes = row.stringOrNull(18).orEmpty(),
+            inspectionStatus = row.stringOrNull(19).orEmpty(),
+            inspectionReason = row.stringOrNull(20).orEmpty(),
+            inspectedBy = row.stringOrNull(21).orEmpty(),
+            inspectedAtMs = row.longOrZero(22),
+            inspectionPhotoUrl = row.stringOrNull(23).orEmpty(),
+            inspectionPhotoTimestampMs = row.longOrZero(24),
+            inspectionPhotoLat = row.doubleOrNull(25),
+            inspectionPhotoLng = row.doubleOrNull(26),
+            gpsCorrected = row.intOrZero(27) != 0
+        )
+    }
 
     suspend fun fetchTableCounts(config: OnlineSqlConfig): Result<SqlSyncCounts> =
         withContext(Dispatchers.IO) {
@@ -387,7 +522,8 @@ class OnlineSqlRepository {
                     listOf(
                         SqlStatement(
                             """
-                            SELECT uid, full_name, username, password_hash, role, is_active, photo_url, created_at_ms, last_seen_ms
+                            SELECT uid, full_name, username, password_hash, role, is_active, photo_url,
+                                   created_at_ms, last_seen_ms, latitude, longitude, location_updated_at_ms
                             FROM users
                             ORDER BY full_name ASC
                             """.trimIndent()
@@ -406,6 +542,9 @@ class OnlineSqlRepository {
                     val photoUrl = row.stringOrNull(6).orEmpty()
                     val createdAtMs = row.longOrZero(7)
                     val lastSeenMs = row.longOrZero(8)
+                    val lat = row.doubleOrNull(9)
+                    val lng = row.doubleOrNull(10)
+                    val locUpdated = row.longOrZero(11)
                     UserAccount(
                         id = uid,
                         fullName = fullName,
@@ -415,7 +554,10 @@ class OnlineSqlRepository {
                         isActive = isActive,
                         profilePhotoUri = photoUrl,
                         createdAtMs = createdAtMs,
-                        lastSeenEpochMs = lastSeenMs
+                        lastSeenEpochMs = lastSeenMs,
+                        latitude = lat,
+                        longitude = lng,
+                        locationUpdatedAtMs = locUpdated
                     )
                 }
             }
@@ -437,7 +579,8 @@ class OnlineSqlRepository {
                 listOf(
                     SqlStatement(
                         sql = """
-                            SELECT uid, full_name, username, password_hash, role, is_active, photo_url, created_at_ms, last_seen_ms
+                            SELECT uid, full_name, username, password_hash, role, is_active, photo_url,
+                                   created_at_ms, last_seen_ms, latitude, longitude, location_updated_at_ms
                             FROM users
                             WHERE LOWER(username) = ?
                             LIMIT 1
@@ -459,6 +602,9 @@ class OnlineSqlRepository {
             val isActive = row.intOrZero(5) != 0
             val photoUrl = row.stringOrNull(6).orEmpty()
             val createdAtMs = row.longOrZero(7)
+            val lat = row.doubleOrNull(9)
+            val lng = row.doubleOrNull(10)
+            val locUpdated = row.longOrZero(11)
 
             if (storedHash.isBlank() || !PasswordHasher.verifyPassword(rawPassword, storedHash)) {
                 throw IllegalStateException("Username atau password tidak sesuai.")
@@ -489,28 +635,47 @@ class OnlineSqlRepository {
                 isActive = true,
                 profilePhotoUri = photoUrl,
                 createdAtMs = createdAtMs,
-                lastSeenEpochMs = nowMs
+                lastSeenEpochMs = nowMs,
+                latitude = lat,
+                longitude = lng,
+                locationUpdatedAtMs = locUpdated
             )
         }
     }
 
-    suspend fun touchUserPresenceInSql(config: OnlineSqlConfig, uid: String): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            if (!config.isConfigured || uid.isBlank()) return@withContext Result.success(Unit)
-            runCatching {
-                val now = System.currentTimeMillis()
-                executePipeline(
-                    config,
-                    listOf(
-                        SqlStatement(
-                            sql = "UPDATE users SET last_seen_ms = ? WHERE uid = ?",
-                            args = listOf(sqlInt(now), sqlText(uid))
-                        )
+    suspend fun touchUserPresenceInSql(
+        config: OnlineSqlConfig,
+        uid: String,
+        latitude: Double? = null,
+        longitude: Double? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!config.isConfigured || uid.isBlank()) return@withContext Result.success(Unit)
+        runCatching {
+            val now = System.currentTimeMillis()
+            val hasValidCoords = latitude != null && longitude != null &&
+                latitude in -90.0..90.0 && longitude in -180.0..180.0 &&
+                !(latitude == 0.0 && longitude == 0.0)
+            val stmt = if (hasValidCoords) {
+                SqlStatement(
+                    sql = "UPDATE users SET last_seen_ms = ?, latitude = ?, longitude = ?, location_updated_at_ms = ? WHERE uid = ?",
+                    args = listOf(
+                        sqlInt(now),
+                        sqlFloatOrNull(latitude),
+                        sqlFloatOrNull(longitude),
+                        sqlInt(now),
+                        sqlText(uid)
                     )
                 )
-                Unit
+            } else {
+                SqlStatement(
+                    sql = "UPDATE users SET last_seen_ms = ? WHERE uid = ?",
+                    args = listOf(sqlInt(now), sqlText(uid))
+                )
             }
+            executePipeline(config, listOf(stmt))
+            Unit
         }
+    }
 
     suspend fun fetchChatMessagesFromSql(
         config: OnlineSqlConfig,
@@ -527,7 +692,8 @@ class OnlineSqlRepository {
                             SELECT id, sender_id, sender_name, sender_username, sender_role,
                                    message, image_url, is_question, referenced_id_pel, referenced_customer_name,
                                    reply_to_message_id, reply_to_sender_name, reply_to_sender_username,
-                                   reply_to_text, mentioned_usernames, timestamp_ms
+                                   reply_to_text, mentioned_usernames, timestamp_ms,
+                                   file_name, file_mime_type, file_size_bytes, file_data_url
                             FROM chat_messages
                             WHERE workspace_id = ?
                             ORDER BY timestamp_ms DESC
@@ -538,48 +704,126 @@ class OnlineSqlRepository {
                 )
             )
             val rows = results.firstOrNull()?.rows ?: emptyList()
-            rows.mapNotNull { row ->
-                val id = row.stringOrNull(0) ?: return@mapNotNull null
-                val senderId = row.stringOrNull(1).orEmpty()
-                val senderName = row.stringOrNull(2).orEmpty().ifBlank { "Petugas" }
-                val senderUsername = row.stringOrNull(3).orEmpty()
-                val roleStr = row.stringOrNull(4).orEmpty()
-                val senderRole = if (roleStr.equals("ADMIN", ignoreCase = true)) UserRole.ADMIN else UserRole.VIEWER
-                val msg = row.stringOrNull(5).orEmpty()
-                val imageUrl = row.stringOrNull(6).orEmpty()
-                val isQuestion = row.intOrZero(7) != 0
-                val refIdPel = row.stringOrNull(8).orEmpty()
-                val refName = row.stringOrNull(9).orEmpty()
-                val replyId = row.stringOrNull(10).orEmpty()
-                val replySender = row.stringOrNull(11).orEmpty()
-                val replyUsername = row.stringOrNull(12).orEmpty()
-                val replyText = row.stringOrNull(13).orEmpty()
-                val mentionsRaw = row.stringOrNull(14).orEmpty()
-                val mentions = mentionsRaw.split(",")
-                    .map { it.trim() }
-                    .filter { it.isNotBlank() }
-                val ts = row.longOrZero(15)
-                ChatMessage(
-                    id = id,
-                    senderId = senderId,
-                    senderName = senderName,
-                    senderUsername = senderUsername,
-                    senderRole = senderRole,
-                    senderPhotoUri = "",
-                    message = msg,
-                    imageUrl = imageUrl,
-                    isQuestion = isQuestion,
-                    referencedIdPel = refIdPel,
-                    referencedCustomerName = refName,
-                    replyToMessageId = replyId,
-                    replyToSenderName = replySender,
-                    replyToSenderUsername = replyUsername,
-                    replyToText = replyText,
-                    mentionedUsernames = mentions,
-                    timestampMs = ts
-                )
-            }.sortedBy { it.timestampMs }
+            rows.mapNotNull { mapChatRow(it) }.sortedBy { it.timestampMs }
         }
+    }
+
+    /**
+     * Ultra-fast single-roundtrip incremental chat + settings sync used by real-time polling
+     * so normal polls transfer minimal bytes and run with near-zero delay.
+     */
+    suspend fun fetchChatDeltaAndSettingsFromSql(
+        config: OnlineSqlConfig,
+        workspaceId: String,
+        afterTimestampMs: Long,
+        limit: Int = 100
+    ): Result<ChatDeltaSyncResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureSchema(config).getOrThrow()
+            val results = executePipeline(
+                config,
+                listOf(
+                    SqlStatement(
+                        sql = "SELECT COUNT(*) FROM chat_messages WHERE workspace_id = ?",
+                        args = listOf(sqlText(workspaceId))
+                    ),
+                    SqlStatement(
+                        sql = """
+                            SELECT id, sender_id, sender_name, sender_username, sender_role,
+                                   message, image_url, is_question, referenced_id_pel, referenced_customer_name,
+                                   reply_to_message_id, reply_to_sender_name, reply_to_sender_username,
+                                   reply_to_text, mentioned_usernames, timestamp_ms,
+                                   file_name, file_mime_type, file_size_bytes, file_data_url
+                            FROM chat_messages
+                            WHERE workspace_id = ? AND timestamp_ms > ?
+                            ORDER BY timestamp_ms ASC
+                            LIMIT ?
+                        """.trimIndent(),
+                        args = listOf(
+                            sqlText(workspaceId),
+                            sqlInt(afterTimestampMs),
+                            sqlInt(limit.toLong())
+                        )
+                    ),
+                    SqlStatement(
+                        sql = """
+                            SELECT chat_disabled, disabled_by, disabled_notice, updated_at_ms
+                            FROM chat_settings
+                            WHERE workspace_id = ?
+                            LIMIT 1
+                        """.trimIndent(),
+                        args = listOf(sqlText(workspaceId))
+                    )
+                )
+            )
+            val totalCount = results.getOrNull(0)?.rows?.firstOrNull()?.intOrZero(0) ?: 0
+            val newMsgs = results.getOrNull(1)?.rows.orEmpty().mapNotNull { mapChatRow(it) }
+            val cfgRow = results.getOrNull(2)?.rows?.firstOrNull()
+            val settings = if (cfgRow != null) {
+                ChatCommunityState(
+                    isChatDisabled = cfgRow.intOrZero(0) != 0,
+                    disabledBy = cfgRow.stringOrNull(1).orEmpty(),
+                    disabledNotice = cfgRow.stringOrNull(2).orEmpty(),
+                    updatedAtMs = cfgRow.longOrZero(3)
+                )
+            } else null
+
+            ChatDeltaSyncResult(
+                remoteTotalCount = totalCount,
+                newMessages = newMsgs,
+                chatSettings = settings
+            )
+        }
+    }
+
+    private fun mapChatRow(row: SqlRow): ChatMessage? {
+        val id = row.stringOrNull(0) ?: return null
+        val senderId = row.stringOrNull(1).orEmpty()
+        val senderName = row.stringOrNull(2).orEmpty().ifBlank { "Petugas" }
+        val senderUsername = row.stringOrNull(3).orEmpty()
+        val roleStr = row.stringOrNull(4).orEmpty()
+        val senderRole = if (roleStr.equals("ADMIN", ignoreCase = true)) UserRole.ADMIN else UserRole.VIEWER
+        val msg = row.stringOrNull(5).orEmpty()
+        val imageUrl = row.stringOrNull(6).orEmpty()
+        val isQuestion = row.intOrZero(7) != 0
+        val refIdPel = row.stringOrNull(8).orEmpty()
+        val refName = row.stringOrNull(9).orEmpty()
+        val replyId = row.stringOrNull(10).orEmpty()
+        val replySender = row.stringOrNull(11).orEmpty()
+        val replyUsername = row.stringOrNull(12).orEmpty()
+        val replyText = row.stringOrNull(13).orEmpty()
+        val mentionsRaw = row.stringOrNull(14).orEmpty()
+        val mentions = mentionsRaw.split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val ts = row.longOrZero(15)
+        val fileName = row.stringOrNull(16).orEmpty()
+        val fileMime = row.stringOrNull(17).orEmpty()
+        val fileSize = row.longOrZero(18)
+        val fileDataUrl = row.stringOrNull(19).orEmpty()
+        return ChatMessage(
+            id = id,
+            senderId = senderId,
+            senderName = senderName,
+            senderUsername = senderUsername,
+            senderRole = senderRole,
+            senderPhotoUri = "",
+            message = msg,
+            imageUrl = imageUrl,
+            isQuestion = isQuestion,
+            referencedIdPel = refIdPel,
+            referencedCustomerName = refName,
+            replyToMessageId = replyId,
+            replyToSenderName = replySender,
+            replyToSenderUsername = replyUsername,
+            replyToText = replyText,
+            mentionedUsernames = mentions,
+            timestampMs = ts,
+            fileName = fileName,
+            fileMimeType = fileMime,
+            fileSizeBytes = fileSize,
+            fileDataUrl = fileDataUrl
+        )
     }
 
     suspend fun insertAdminNotification(
@@ -750,10 +994,10 @@ class OnlineSqlRepository {
         customers: List<Customer>,
         chatMessages: List<ChatMessage> = emptyList(),
         includeAccounts: Boolean = true,
-        sourceComment: String = "Database Online TOPCER v2.0"
+        sourceComment: String = "Database Online TOPCER v2.1"
     ) {
         val nowMs = System.currentTimeMillis()
-        writer.appendLine("-- TOPCER v2.0 (ULP CICURUG P2TL) SQL Database Export")
+        writer.appendLine("-- TOPCER v2.1 (ULP CICURUG P2TL) SQL Database Export")
         writer.appendLine("-- Sumber: $sourceComment")
         writer.appendLine()
         if (includeAccounts) {
@@ -802,15 +1046,18 @@ class OnlineSqlRepository {
         customers.forEachIndexed { idx, c ->
             val latLit = c.latitude?.toString() ?: "NULL"
             val lngLit = c.longitude?.toString() ?: "NULL"
+            val photoLatLit = c.inspectionPhotoLat?.toString() ?: "NULL"
+            val photoLngLit = c.inspectionPhotoLng?.toString() ?: "NULL"
             writer.appendLine(
-                "INSERT INTO customers (id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang, telepon, email, kategori_dlpd, sub_dlpd, tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms, updated_at_ms) " +
+                "INSERT INTO customers (id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang, telepon, email, kategori_dlpd, sub_dlpd, tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms, inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat, inspection_photo_lng, gps_corrected, updated_at_ms) " +
                     "VALUES (${sqlLit(c.id)}, ${sqlLit(c.no)}, ${sqlLit(c.idPelanggan)}, ${sqlLit(c.name)}, " +
                     "${sqlLit(c.address)}, ${sqlLit(c.tarif)}, ${sqlLit(c.daya)}, ${sqlLit(c.gardu)}, ${sqlLit(c.tiang)}, " +
                     "${sqlLit(c.phone)}, ${sqlLit(c.email)}, " +
                     "${sqlLit(c.effectiveDlpdCategory)}, ${sqlLit(c.subDlpd)}, ${sqlLit(c.tanggalTerakhirDiperiksa)}, " +
                     "$latLit, $lngLit, ${sqlLit(c.mapsUrl)}, ${sqlLit(c.housePhotoUrl)}, ${sqlLit(c.notes)}, " +
-                    "${sqlLit(c.inspectionStatus)}, ${sqlLit(c.inspectionReason)}, ${sqlLit(c.inspectedBy)}, ${c.inspectedAtMs}, $nowMs) " +
-                    "ON CONFLICT(id) DO UPDATE SET no_urut=excluded.no_urut, id_pelanggan=excluded.id_pelanggan, nama=excluded.nama, alamat=excluded.alamat, tarif=excluded.tarif, daya=excluded.daya, gardu=excluded.gardu, tiang=excluded.tiang, kategori_dlpd=excluded.kategori_dlpd, sub_dlpd=excluded.sub_dlpd, tanggal_terakhir_diperiksa=excluded.tanggal_terakhir_diperiksa, latitude=excluded.latitude, longitude=excluded.longitude, maps_url=excluded.maps_url, foto_lokasi=excluded.foto_lokasi, keterangan=excluded.keterangan, inspection_status=excluded.inspection_status, inspection_reason=excluded.inspection_reason, inspected_by=excluded.inspected_by, inspected_at_ms=excluded.inspected_at_ms, updated_at_ms=excluded.updated_at_ms;"
+                    "${sqlLit(c.inspectionStatus)}, ${sqlLit(c.inspectionReason)}, ${sqlLit(c.inspectedBy)}, ${c.inspectedAtMs}, " +
+                    "${sqlLit(c.inspectionPhotoUrl)}, ${c.inspectionPhotoTimestampMs}, $photoLatLit, $photoLngLit, ${if (c.gpsCorrected) 1 else 0}, $nowMs) " +
+                    "ON CONFLICT(id) DO UPDATE SET no_urut=excluded.no_urut, id_pelanggan=excluded.id_pelanggan, nama=excluded.nama, alamat=excluded.alamat, tarif=excluded.tarif, daya=excluded.daya, gardu=excluded.gardu, tiang=excluded.tiang, kategori_dlpd=excluded.kategori_dlpd, sub_dlpd=excluded.sub_dlpd, tanggal_terakhir_diperiksa=excluded.tanggal_terakhir_diperiksa, latitude=excluded.latitude, longitude=excluded.longitude, maps_url=excluded.maps_url, foto_lokasi=excluded.foto_lokasi, keterangan=excluded.keterangan, inspection_status=excluded.inspection_status, inspection_reason=excluded.inspection_reason, inspected_by=excluded.inspected_by, inspected_at_ms=excluded.inspected_at_ms, inspection_photo_url=excluded.inspection_photo_url, inspection_photo_timestamp_ms=excluded.inspection_photo_timestamp_ms, inspection_photo_lat=excluded.inspection_photo_lat, inspection_photo_lng=excluded.inspection_photo_lng, gps_corrected=excluded.gps_corrected, updated_at_ms=excluded.updated_at_ms;"
             )
             if ((idx + 1) % 5000 == 0) {
                 writer.appendLine("COMMIT;")
@@ -826,8 +1073,8 @@ class OnlineSqlRepository {
             chatMessages.forEach { m ->
                 val mentionsCsv = m.mentionedUsernames.joinToString(",")
                 writer.appendLine(
-                    "INSERT INTO chat_messages (id, workspace_id, sender_id, sender_name, sender_username, sender_role, message, image_url, is_question, referenced_id_pel, referenced_customer_name, reply_to_message_id, reply_to_sender_name, reply_to_sender_username, reply_to_text, mentioned_usernames, timestamp_ms) " +
-                        "VALUES (${sqlLit(m.id)}, ${sqlLit(workspaceId)}, ${sqlLit(m.senderId)}, ${sqlLit(m.senderName)}, ${sqlLit(m.senderUsername)}, ${sqlLit(m.senderRole.name)}, ${sqlLit(m.message)}, ${sqlLit(m.imageUrl)}, ${if (m.isQuestion) 1 else 0}, ${sqlLit(m.referencedIdPel)}, ${sqlLit(m.referencedCustomerName)}, ${sqlLit(m.replyToMessageId)}, ${sqlLit(m.replyToSenderName)}, ${sqlLit(m.replyToSenderUsername)}, ${sqlLit(m.replyToText)}, ${sqlLit(mentionsCsv)}, ${m.timestampMs}) " +
+                    "INSERT INTO chat_messages (id, workspace_id, sender_id, sender_name, sender_username, sender_role, message, image_url, is_question, referenced_id_pel, referenced_customer_name, reply_to_message_id, reply_to_sender_name, reply_to_sender_username, reply_to_text, mentioned_usernames, timestamp_ms, file_name, file_mime_type, file_size_bytes, file_data_url) " +
+                        "VALUES (${sqlLit(m.id)}, ${sqlLit(workspaceId)}, ${sqlLit(m.senderId)}, ${sqlLit(m.senderName)}, ${sqlLit(m.senderUsername)}, ${sqlLit(m.senderRole.name)}, ${sqlLit(m.message)}, ${sqlLit(m.imageUrl)}, ${if (m.isQuestion) 1 else 0}, ${sqlLit(m.referencedIdPel)}, ${sqlLit(m.referencedCustomerName)}, ${sqlLit(m.replyToMessageId)}, ${sqlLit(m.replyToSenderName)}, ${sqlLit(m.replyToSenderUsername)}, ${sqlLit(m.replyToText)}, ${sqlLit(mentionsCsv)}, ${m.timestampMs}, ${sqlLit(m.fileName)}, ${sqlLit(m.fileMimeType)}, ${m.fileSizeBytes}, ${sqlLit(m.fileDataUrl)}) " +
                         "ON CONFLICT(id) DO NOTHING;"
                 )
             }
@@ -853,8 +1100,9 @@ class OnlineSqlRepository {
                 id, workspace_id, sender_id, sender_name, sender_username, sender_role,
                 message, image_url, is_question, referenced_id_pel, referenced_customer_name,
                 reply_to_message_id, reply_to_sender_name, reply_to_sender_username,
-                reply_to_text, mentioned_usernames, timestamp_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                reply_to_text, mentioned_usernames, timestamp_ms,
+                file_name, file_mime_type, file_size_bytes, file_data_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
         """.trimIndent()
         return SqlStatement(
@@ -876,7 +1124,11 @@ class OnlineSqlRepository {
                 sqlText(m.replyToSenderUsername),
                 sqlText(m.replyToText),
                 sqlText(m.mentionedUsernames.joinToString(",")),
-                sqlInt(m.timestampMs)
+                sqlInt(m.timestampMs),
+                sqlText(m.fileName),
+                sqlText(m.fileMimeType),
+                sqlInt(m.fileSizeBytes),
+                sqlText(m.fileDataUrl)
             )
         )
     }
@@ -947,8 +1199,10 @@ class OnlineSqlRepository {
                 id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
                 telepon, email, kategori_dlpd, sub_dlpd,
                 tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi,
-                keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms,
+                inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
+                inspection_photo_lng, gps_corrected, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 no_urut = excluded.no_urut,
                 id_pelanggan = excluded.id_pelanggan,
@@ -972,6 +1226,11 @@ class OnlineSqlRepository {
                 inspection_reason = excluded.inspection_reason,
                 inspected_by = excluded.inspected_by,
                 inspected_at_ms = excluded.inspected_at_ms,
+                inspection_photo_url = excluded.inspection_photo_url,
+                inspection_photo_timestamp_ms = excluded.inspection_photo_timestamp_ms,
+                inspection_photo_lat = excluded.inspection_photo_lat,
+                inspection_photo_lng = excluded.inspection_photo_lng,
+                gps_corrected = excluded.gps_corrected,
                 updated_at_ms = excluded.updated_at_ms
         """.trimIndent()
         return SqlStatement(
@@ -1000,6 +1259,11 @@ class OnlineSqlRepository {
                 sqlText(customer.inspectionReason),
                 sqlText(customer.inspectedBy),
                 sqlInt(customer.inspectedAtMs),
+                sqlText(customer.inspectionPhotoUrl),
+                sqlInt(customer.inspectionPhotoTimestampMs),
+                sqlFloatOrNull(customer.inspectionPhotoLat),
+                sqlFloatOrNull(customer.inspectionPhotoLng),
+                sqlInt(if (customer.gpsCorrected) 1L else 0L),
                 sqlInt(System.currentTimeMillis())
             )
         )
@@ -1159,6 +1423,9 @@ class OnlineSqlRepository {
                 photo_url TEXT DEFAULT '',
                 workspace_id TEXT NOT NULL,
                 last_seen_ms INTEGER NOT NULL DEFAULT 0,
+                latitude REAL,
+                longitude REAL,
+                location_updated_at_ms INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -1189,6 +1456,11 @@ class OnlineSqlRepository {
                 inspection_reason TEXT DEFAULT '',
                 inspected_by TEXT DEFAULT '',
                 inspected_at_ms INTEGER NOT NULL DEFAULT 0,
+                inspection_photo_url TEXT DEFAULT '',
+                inspection_photo_timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                inspection_photo_lat REAL,
+                inspection_photo_lng REAL,
+                gps_corrected INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL
             );
         """.trimIndent()
@@ -1211,7 +1483,11 @@ class OnlineSqlRepository {
                 reply_to_sender_username TEXT DEFAULT '',
                 reply_to_text TEXT DEFAULT '',
                 mentioned_usernames TEXT DEFAULT '',
-                timestamp_ms INTEGER NOT NULL
+                timestamp_ms INTEGER NOT NULL,
+                file_name TEXT DEFAULT '',
+                file_mime_type TEXT DEFAULT '',
+                file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                file_data_url TEXT DEFAULT ''
             );
         """.trimIndent()
 

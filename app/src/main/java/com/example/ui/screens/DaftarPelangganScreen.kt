@@ -4,7 +4,6 @@ import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,11 +21,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FilterList
@@ -42,8 +42,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -67,6 +65,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.Customer
 import com.example.model.CustomerSortOption
@@ -101,6 +100,8 @@ fun DaftarPelangganScreen(
 ) {
     val context = LocalContext.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
+    var statusDropdownExpanded by remember { mutableStateOf(false) }
+    var dlpdDropdownExpanded by remember { mutableStateOf(false) }
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -375,51 +376,170 @@ fun DaftarPelangganScreen(
                     }
                 }
 
-                // Filter Status TO & Kategori dalam satu baris ringkas
+                // Filter Status TO & Kategori DLPD (Dropdown, tidak ke samping)
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    listOf("Semua", "Belum", "Selesai").forEach { statusOption ->
-                        FilterChip(
-                            selected = uiState.statusFilter == statusOption,
-                            onClick = { onSelectStatusFilter(statusOption) },
-                            label = {
-                                Text(
-                                    when (statusOption) {
-                                        "Belum" -> "Belum (${uiState.pendingCount})"
-                                        "Selesai" -> "Selesai (${uiState.completedCount})"
-                                        else -> "Semua Status"
-                                    }
-                                )
+                    Box(modifier = Modifier.weight(1f)) {
+                        val statusLabel = when (uiState.statusFilter) {
+                            "Belum" -> "Belum (${uiState.pendingCount})"
+                            "Selesai" -> "Selesai (${uiState.completedCount})"
+                            else -> "Status: Semua"
+                        }
+                        Surface(
+                            onClick = { statusDropdownExpanded = true },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (uiState.statusFilter != "Semua") {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.surface
                             },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.secondary,
-                                selectedLabelColor = MaterialTheme.colorScheme.onSecondary
+                            border = BorderStroke(
+                                1.dp,
+                                if (uiState.statusFilter != "Semua") MaterialTheme.colorScheme.secondary
+                                else MaterialTheme.colorScheme.outlineVariant
                             ),
-                            modifier = Modifier.testTag("list_status_chip_$statusOption")
-                        )
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("list_status_dropdown_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = statusLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (uiState.statusFilter != "Semua") {
+                                        MaterialTheme.colorScheme.onSecondary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowDropDown,
+                                    contentDescription = "Pilih status TO",
+                                    tint = if (uiState.statusFilter != "Semua") {
+                                        MaterialTheme.colorScheme.onSecondary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = statusDropdownExpanded,
+                            onDismissRequest = { statusDropdownExpanded = false }
+                        ) {
+                            listOf("Semua", "Belum", "Selesai").forEach { statusOption ->
+                                val isSelected = uiState.statusFilter == statusOption
+                                val optLabel = when (statusOption) {
+                                    "Belum" -> "Belum Diperiksa (${uiState.pendingCount})"
+                                    "Selesai" -> "Sudah Diperiksa (${uiState.completedCount})"
+                                    else -> "Semua Status TO"
+                                }
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = optLabel,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    },
+                                    onClick = {
+                                        onSelectStatusFilter(statusOption)
+                                        statusDropdownExpanded = false
+                                    },
+                                    modifier = Modifier.testTag("list_status_chip_$statusOption")
+                                )
+                            }
+                        }
                     }
-                    if (uiState.categories.size > 1) {
-                        uiState.categories.filterNot { it == "Semua" }.forEach { cat ->
-                            val isSelected = uiState.selectedCategory == cat
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = {
-                                    onSelectCategory(if (isSelected) "Semua" else cat)
-                                },
-                                label = { Text(cat) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                modifier = Modifier.testTag("list_chip_$cat")
-                            )
+
+                    Box(modifier = Modifier.weight(1f)) {
+                        val isDlpdFiltered = uiState.selectedCategory != "Semua"
+                        Surface(
+                            onClick = { dlpdDropdownExpanded = true },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isDlpdFiltered) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isDlpdFiltered) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("list_dlpd_dropdown_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = if (isDlpdFiltered) "DLPD: ${uiState.selectedCategory}" else "DLPD: Semua",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isDlpdFiltered) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowDropDown,
+                                    contentDescription = "Pilih kategori DLPD",
+                                    tint = if (isDlpdFiltered) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = dlpdDropdownExpanded,
+                            onDismissRequest = { dlpdDropdownExpanded = false },
+                            modifier = Modifier.heightIn(max = 320.dp)
+                        ) {
+                            uiState.categories.forEach { cat ->
+                                val isSelected = uiState.selectedCategory == cat
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (cat == "Semua") "Semua Kategori DLPD" else cat,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    },
+                                    onClick = {
+                                        onSelectCategory(cat)
+                                        dlpdDropdownExpanded = false
+                                    },
+                                    modifier = Modifier.testTag("list_chip_$cat")
+                                )
+                            }
                         }
                     }
                 }
@@ -546,6 +666,7 @@ fun DaftarPelangganScreen(
                             CustomerCard(
                                 customer = customer,
                                 distanceKm = dist,
+                                isAdmin = uiState.isAdmin,
                                 onClick = { onSelectCustomer(customer) },
                                 onViewOnMap = { onViewCustomerOnMap(customer) },
                                 onNavigate = { LocationAndIntentHelper.openGoogleMapsNavigation(context, customer) },

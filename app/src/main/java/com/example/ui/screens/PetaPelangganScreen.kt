@@ -19,7 +19,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,27 +29,37 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Directions
+import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.LocationSearching
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Streetview
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.TaskAlt
 import androidx.compose.material.icons.rounded.ZoomOutMap
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -57,11 +67,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -71,6 +82,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -93,10 +105,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.model.Customer
+import com.example.model.UserAccount
+import com.example.model.UserRole
 import com.example.ui.CustomerUiState
 import com.example.ui.SyncUiState
-import com.example.ui.components.CategoryBadge
-import com.example.ui.components.CustomerAvatar
 import com.example.ui.components.EmptyDatabaseStateCard
 import com.example.ui.components.FullScreenPhotoDialog
 import com.example.ui.components.HousePhotoPreviewBox
@@ -111,9 +123,11 @@ import org.osmdroid.config.Configuration
 import org.osmdroid.events.MapListener
 import org.osmdroid.events.ScrollEvent
 import org.osmdroid.events.ZoomEvent
+import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
@@ -121,6 +135,46 @@ import java.io.File
 import kotlin.math.min
 
 private const val MAX_RENDERED_MAP_ITEMS = 180
+
+private enum class MapLayerStyle(val label: String) {
+    GOOGLE_STREETS("Google Maps"),
+    GOOGLE_HYBRID("Google Satelit"),
+    OSM("Peta OSM")
+}
+
+private val GoogleStreetsTileSource: OnlineTileSourceBase = object : OnlineTileSourceBase(
+    "GoogleStreets",
+    0,
+    20,
+    256,
+    ".png",
+    arrayOf("https://mt0.google.com/vt/", "https://mt1.google.com/vt/", "https://mt2.google.com/vt/", "https://mt3.google.com/vt/")
+) {
+    override fun getTileURLString(pMapTileIndex: Long): String {
+        val z = MapTileIndex.getZoom(pMapTileIndex)
+        val x = MapTileIndex.getX(pMapTileIndex)
+        val y = MapTileIndex.getY(pMapTileIndex)
+        val mirror = (x + y) and 3
+        return "https://mt$mirror.google.com/vt/lyrs=m&hl=id&x=$x&y=$y&z=$z"
+    }
+}
+
+private val GoogleHybridTileSource: OnlineTileSourceBase = object : OnlineTileSourceBase(
+    "GoogleHybrid",
+    0,
+    20,
+    256,
+    ".png",
+    arrayOf("https://mt0.google.com/vt/", "https://mt1.google.com/vt/", "https://mt2.google.com/vt/", "https://mt3.google.com/vt/")
+) {
+    override fun getTileURLString(pMapTileIndex: Long): String {
+        val z = MapTileIndex.getZoom(pMapTileIndex)
+        val x = MapTileIndex.getX(pMapTileIndex)
+        val y = MapTileIndex.getY(pMapTileIndex)
+        val mirror = (x + y) and 3
+        return "https://mt$mirror.google.com/vt/lyrs=y&hl=id&x=$x&y=$y&z=$z"
+    }
+}
 
 private sealed interface MapRenderNode {
     data class Single(val customer: Customer) : MapRenderNode
@@ -142,6 +196,7 @@ fun PetaPelangganScreen(
     onMarkCustomerStatus: (Customer) -> Unit,
     onRefreshSync: () -> Unit,
     onRefreshLocation: () -> Unit,
+    onLiveLocationUpdate: (Double, Double) -> Unit = { _, _ -> },
     onClearMapFocus: () -> Unit,
     onGoToDatabaseSetup: () -> Unit,
     onOpenNotifications: () -> Unit,
@@ -155,38 +210,75 @@ fun PetaPelangganScreen(
     // Configure osmdroid tile cache strictly inside internal cacheDir (no storage permissions)
     remember(context) {
         Configuration.getInstance().apply {
-            userAgentValue = context.packageName
+            userAgentValue = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 TOPCER/2.1"
             osmdroidBasePath = context.cacheDir
             osmdroidTileCache = File(context.cacheDir, "osmdroid/tiles").apply { mkdirs() }
         }
         true
     }
 
+    var selectedMapLayer by remember { mutableStateOf(MapLayerStyle.GOOGLE_STREETS) }
+    var layerMenuExpanded by remember { mutableStateOf(false) }
+
     val mapView = remember {
         MapView(context).apply {
-            setTileSource(TileSourceFactory.MAPNIK)
+            setTileSource(GoogleStreetsTileSource)
             setMultiTouchControls(true)
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             controller.setZoom(11.5)
-            // Default center: Jakarta, Indonesia until customer pins or user GPS loads
-            controller.setCenter(GeoPoint(-6.2088, 106.8456))
+            // Default center: Jakarta / Cicurug until customer pins or user GPS loads
+            controller.setCenter(GeoPoint(-6.783, 106.783))
         }
+    }
+
+    LaunchedEffect(selectedMapLayer) {
+        val nextSource = when (selectedMapLayer) {
+            MapLayerStyle.GOOGLE_STREETS -> GoogleStreetsTileSource
+            MapLayerStyle.GOOGLE_HYBRID -> GoogleHybridTileSource
+            MapLayerStyle.OSM -> TileSourceFactory.MAPNIK
+        }
+        mapView.setTileSource(nextSource)
+        mapView.invalidate()
     }
 
     var hasCenteredInitialPins by remember { mutableStateOf(false) }
     var currentBoundingBox by remember { mutableStateOf<BoundingBox?>(null) }
     var currentZoom by remember { mutableDoubleStateOf(11.5) }
     var renderedPinCount by remember { mutableIntStateOf(0) }
-    val drawableCache = remember { LruCache<String, BitmapDrawable>(180) }
+    val drawableCache = remember { LruCache<String, BitmapDrawable>(220) }
     val userMarkerDrawable = remember(context) { createUserLocationDrawable(context) }
+
+    var dlpdDropdownExpanded by remember { mutableStateOf(false) }
+    var statusDropdownExpanded by remember { mutableStateOf(false) }
+    var selectedOnlineUser by remember { mutableStateOf<UserAccount?>(null) }
+    var showOnlineUsersDialog by remember { mutableStateOf(false) }
+    var hasLocationPermission by remember {
+        mutableStateOf(LocationAndIntentHelper.hasLocationPermission(context))
+    }
+
+    LaunchedEffect(uiState.selectedCustomer?.id) {
+        if (uiState.selectedCustomer != null) {
+            selectedOnlineUser = null
+        }
+    }
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
         val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        hasLocationPermission = granted
         if (granted) {
             onRefreshLocation()
+        }
+    }
+
+    // Stream continuous live GPS coordinates to share real-time user marker on map
+    LaunchedEffect(hasLocationPermission) {
+        if (hasLocationPermission) {
+            LocationAndIntentHelper.observeLocationUpdates(context).collect { (lat, lng) ->
+                onLiveLocationUpdate(lat, lng)
+            }
         }
     }
 
@@ -218,7 +310,10 @@ fun PetaPelangganScreen(
 
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
+                Lifecycle.Event.ON_RESUME -> {
+                    mapView.onResume()
+                    hasLocationPermission = LocationAndIntentHelper.hasLocationPermission(context)
+                }
                 Lifecycle.Event.ON_PAUSE -> mapView.onPause()
                 else -> Unit
             }
@@ -245,12 +340,16 @@ fun PetaPelangganScreen(
     }
 
     // Viewport bounding-box filtering + spatial grid clustering on Dispatchers.Default for 100k scalability
+    // Also renders live online team user markers visually distinct from customer TO pins.
     LaunchedEffect(
         mappableCustomers,
         currentBoundingBox,
         currentZoom,
         uiState.selectedCustomer?.id,
-        uiState.userLocation
+        uiState.userLocation,
+        uiState.onlineUsers,
+        uiState.currentUser?.id,
+        selectedOnlineUser?.id
     ) {
         val selectedId = uiState.selectedCustomer?.id
         val renderNodes = withContext(Dispatchers.Default) {
@@ -263,16 +362,6 @@ fun PetaPelangganScreen(
         renderedPinCount = renderNodes.size
 
         mapView.overlays.clear()
-
-        uiState.userLocation?.let { (lat, lng) ->
-            val userMarker = Marker(mapView).apply {
-                position = GeoPoint(lat, lng)
-                title = "Lokasi Anda"
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                icon = userMarkerDrawable
-            }
-            mapView.overlays.add(userMarker)
-        }
 
         renderNodes.forEach { node ->
             when (node) {
@@ -303,6 +392,7 @@ fun PetaPelangganScreen(
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
                         icon = pinIcon
                         setOnMarkerClickListener { _, _ ->
+                            selectedOnlineUser = null
                             onSelectCustomer(customer)
                             mapView.controller.animateTo(position)
                             true
@@ -325,6 +415,7 @@ fun PetaPelangganScreen(
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                         icon = clusterIcon
                         setOnMarkerClickListener { _, _ ->
+                            selectedOnlineUser = null
                             onSelectCustomer(null)
                             val targetZoom = min(currentZoom + 2.5, 17.5)
                             mapView.controller.setZoom(targetZoom)
@@ -336,6 +427,49 @@ fun PetaPelangganScreen(
                 }
             }
         }
+
+        // Real-time online team users (rendered above customer pins with distinct avatar capsule markers)
+        val selfId = uiState.currentUser?.id
+        uiState.onlineUsers
+            .filter { it.id != selfId && it.hasValidLocation }
+            .forEach { onlineUser ->
+                val isSelectedUser = selectedOnlineUser?.id == onlineUser.id
+                val isAdminUser = onlineUser.role == UserRole.ADMIN
+                val cacheKey = "team_${onlineUser.id}_${onlineUser.username}_${isAdminUser}_$isSelectedUser"
+                val teamPinIcon = drawableCache.get(cacheKey) ?: createOnlineUserPinDrawable(
+                    context = context,
+                    fullName = onlineUser.fullName,
+                    username = onlineUser.username,
+                    isAdmin = isAdminUser,
+                    isSelected = isSelectedUser
+                ).also { drawableCache.put(cacheKey, it) }
+
+                val teamMarker = Marker(mapView).apply {
+                    position = GeoPoint(onlineUser.latitude!!, onlineUser.longitude!!)
+                    title = "${onlineUser.fullName} (@${onlineUser.username})"
+                    snippet = "${onlineUser.role.shortLabel} • Tim Online Real-time"
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    icon = teamPinIcon
+                    setOnMarkerClickListener { _, _ ->
+                        onSelectCustomer(null)
+                        selectedOnlineUser = onlineUser
+                        mapView.controller.animateTo(position)
+                        true
+                    }
+                }
+                mapView.overlays.add(teamMarker)
+            }
+
+        uiState.userLocation?.let { (lat, lng) ->
+            val userMarker = Marker(mapView).apply {
+                position = GeoPoint(lat, lng)
+                title = "Lokasi Anda" + (uiState.currentUser?.username?.let { " (@$it)" } ?: "")
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                icon = userMarkerDrawable
+            }
+            mapView.overlays.add(userMarker)
+        }
+
         mapView.invalidate()
     }
 
@@ -474,64 +608,301 @@ fun PetaPelangganScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                listOf("Semua", "Belum", "Selesai").forEach { statusOption ->
-                    val selected = uiState.statusFilter == statusOption
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onSelectStatusFilter(statusOption) },
-                        label = {
-                            Text(
-                                when (statusOption) {
-                                    "Belum" -> "Belum (${uiState.pendingCount})"
-                                    "Selesai" -> "Selesai (${uiState.completedCount})"
-                                    else -> "Semua"
-                                }
-                            )
+                Box(modifier = Modifier.weight(1f)) {
+                    val statusLabel = when (uiState.statusFilter) {
+                        "Belum" -> "Belum (${uiState.pendingCount})"
+                        "Selesai" -> "Selesai (${uiState.completedCount})"
+                        else -> "Status: Semua"
+                    }
+                    Surface(
+                        onClick = { statusDropdownExpanded = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (uiState.statusFilter != "Semua") {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
                         },
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                            selectedContainerColor = MaterialTheme.colorScheme.secondary,
-                            selectedLabelColor = MaterialTheme.colorScheme.onSecondary
+                        shadowElevation = 3.dp,
+                        border = BorderStroke(
+                            1.dp,
+                            if (uiState.statusFilter != "Semua") MaterialTheme.colorScheme.secondary
+                            else MaterialTheme.colorScheme.outlineVariant
                         ),
-                        elevation = FilterChipDefaults.filterChipElevation(elevation = 3.dp),
-                        modifier = Modifier.testTag("map_status_chip_$statusOption")
-                    )
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("map_status_dropdown_button")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Text(
+                                text = statusLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (uiState.statusFilter != "Semua") {
+                                    MaterialTheme.colorScheme.onSecondary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.ArrowDropDown,
+                                contentDescription = "Pilih status TO",
+                                tint = if (uiState.statusFilter != "Semua") {
+                                    MaterialTheme.colorScheme.onSecondary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = statusDropdownExpanded,
+                        onDismissRequest = { statusDropdownExpanded = false }
+                    ) {
+                        listOf("Semua", "Belum", "Selesai").forEach { statusOption ->
+                            val isSelected = uiState.statusFilter == statusOption
+                            val optLabel = when (statusOption) {
+                                "Belum" -> "Belum Diperiksa (${uiState.pendingCount})"
+                                "Selesai" -> "Sudah Diperiksa (${uiState.completedCount})"
+                                else -> "Semua Status TO"
+                            }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = optLabel,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
+                                },
+                                onClick = {
+                                    onSelectStatusFilter(statusOption)
+                                    statusDropdownExpanded = false
+                                },
+                                modifier = Modifier.testTag("map_status_chip_$statusOption")
+                            )
+                        }
+                    }
                 }
-                if (uiState.categories.size > 1) {
-                    uiState.categories.filterNot { it == "Semua" }.forEach { cat ->
-                        val selected = uiState.selectedCategory == cat
-                        FilterChip(
-                            selected = selected,
-                            onClick = { onSelectCategory(if (selected) "Semua" else cat) },
-                            label = { Text(cat) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                                selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            elevation = FilterChipDefaults.filterChipElevation(elevation = 3.dp),
-                            modifier = Modifier.testTag("map_chip_$cat")
-                        )
+
+                Box(modifier = Modifier.weight(1f)) {
+                    val isDlpdFiltered = uiState.selectedCategory != "Semua"
+                    Surface(
+                        onClick = { dlpdDropdownExpanded = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isDlpdFiltered) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
+                        },
+                        shadowElevation = 3.dp,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isDlpdFiltered) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("map_dlpd_dropdown_button")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FilterList,
+                                    contentDescription = null,
+                                    tint = if (isDlpdFiltered) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (isDlpdFiltered) uiState.selectedCategory else "DLPD: Semua",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isDlpdFiltered) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.ArrowDropDown,
+                                contentDescription = "Pilih kategori DLPD",
+                                tint = if (isDlpdFiltered) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = dlpdDropdownExpanded,
+                        onDismissRequest = { dlpdDropdownExpanded = false },
+                        modifier = Modifier.heightIn(max = 320.dp)
+                    ) {
+                        uiState.categories.forEach { cat ->
+                            val isSelected = uiState.selectedCategory == cat
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (cat == "Semua") "Semua Kategori DLPD" else cat,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
+                                },
+                                onClick = {
+                                    onSelectCategory(cat)
+                                    dlpdDropdownExpanded = false
+                                },
+                                modifier = Modifier.testTag("map_dlpd_item_$cat")
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Right-Side Floating Map Controls
+        // Right-Side Floating Google Maps-Style Controls
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .padding(end = 14.dp),
+            horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            Box {
+                SmallFloatingActionButton(
+                    onClick = { layerMenuExpanded = true },
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    contentColor = MaterialTheme.colorScheme.primary,
+                    elevation = FloatingActionButtonDefaults.elevation(4.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("map_layer_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Layers,
+                        contentDescription = "Ganti tampilan peta (${selectedMapLayer.label})"
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = layerMenuExpanded,
+                    onDismissRequest = { layerMenuExpanded = false }
+                ) {
+                    MapLayerStyle.entries.forEach { style ->
+                        val isSelected = selectedMapLayer == style
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = style.label,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            },
+                            onClick = {
+                                selectedMapLayer = style
+                                layerMenuExpanded = false
+                            },
+                            modifier = Modifier.testTag("map_layer_option_${style.name}")
+                        )
+                    }
+                }
+            }
+
+            SmallFloatingActionButton(
+                onClick = { showOnlineUsersDialog = true },
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = androidx.compose.ui.graphics.Color(0xFF4338CA),
+                elevation = FloatingActionButtonDefaults.elevation(4.dp),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("map_online_users_button")
+            ) {
+                BadgedBox(
+                    badge = {
+                        if (uiState.onlineUsersCount > 0) {
+                            Badge(
+                                containerColor = androidx.compose.ui.graphics.Color(0xFF16A34A),
+                                contentColor = androidx.compose.ui.graphics.Color.White
+                            ) {
+                                Text(uiState.onlineUsersCount.coerceAtMost(99).toString())
+                            }
+                        }
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Group,
+                        contentDescription = "Lihat User Tim Online di Peta"
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 4.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(
+                        onClick = { mapView.controller.zoomIn() },
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("map_zoom_in_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Perbesar peta",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    HorizontalDivider(
+                        modifier = Modifier.width(26.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    IconButton(
+                        onClick = { mapView.controller.zoomOut() },
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("map_zoom_out_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Remove,
+                            contentDescription = "Perkecil peta",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
             SmallFloatingActionButton(
                 onClick = {
                     if (LocationAndIntentHelper.hasLocationPermission(context)) {
+                        hasLocationPermission = true
                         onRefreshLocation()
                         uiState.userLocation?.let { (lat, lng) ->
                             mapView.controller.setZoom(15.5)
@@ -571,7 +942,7 @@ fun PetaPelangganScreen(
             }
         }
 
-        // Bottom Area: Empty Onboarding OR Selected Pin Preview OR Status Pill
+        // Bottom Area: Empty Onboarding OR Selected Pin Preview OR Online Team Card OR Status Pill
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -604,6 +975,7 @@ fun PetaPelangganScreen(
                             MapSelectedCustomerCard(
                                 customer = selected,
                                 distanceKm = dist,
+                                isAdmin = uiState.isAdmin,
                                 onClose = { onSelectCustomer(null) },
                                 onOpenDetail = { onOpenCustomerDetail(selected) },
                                 onMarkStatus = { onMarkCustomerStatus(selected) },
@@ -615,7 +987,37 @@ fun PetaPelangganScreen(
                         }
                     }
 
-                    if (uiState.selectedCustomer == null) {
+                    AnimatedVisibility(
+                        visible = uiState.selectedCustomer == null && selectedOnlineUser != null,
+                        enter = slideInVertically { it } + fadeIn(),
+                        exit = slideOutVertically { it } + fadeOut()
+                    ) {
+                        selectedOnlineUser?.let { teamUser ->
+                            val dist = if (uiState.userLocation != null && teamUser.hasValidLocation) {
+                                LocationAndIntentHelper.distanceKm(
+                                    uiState.userLocation.first,
+                                    uiState.userLocation.second,
+                                    teamUser.latitude!!,
+                                    teamUser.longitude!!
+                                )
+                            } else null
+                            MapSelectedOnlineUserCard(
+                                user = teamUser,
+                                distanceKm = dist,
+                                onClose = { selectedOnlineUser = null },
+                                onFocus = {
+                                    if (teamUser.hasValidLocation) {
+                                        mapView.controller.setZoom(16.0)
+                                        mapView.controller.animateTo(
+                                            GeoPoint(teamUser.latitude!!, teamUser.longitude!!)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    if (uiState.selectedCustomer == null && selectedOnlineUser == null) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -641,11 +1043,12 @@ fun PetaPelangganScreen(
                                 shadowElevation = 4.dp,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                             ) {
+                                val onlineGpsCount = uiState.onlineUsers.count { it.hasValidLocation }
                                 Text(
                                     text = if (mappableCustomers.isEmpty()) {
-                                        "Belum ada titik koordinat TO P2TL"
+                                        "Belum ada titik koordinat TO P2TL • ${uiState.onlineUsersCount} tim online"
                                     } else {
-                                        "${mappableCustomers.size} terpetakan • ${uiState.completedCount} TO selesai • $renderedPinCount titik"
+                                        "${mappableCustomers.size} terpetakan • ${uiState.completedCount} TO selesai • $onlineGpsCount tim GPS"
                                     },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -658,12 +1061,36 @@ fun PetaPelangganScreen(
             }
         }
     }
+
+    if (showOnlineUsersDialog) {
+        OnlineUsersMapDialog(
+            onlineUsers = uiState.onlineUsers,
+            currentUserId = uiState.currentUser?.id,
+            myLocation = uiState.userLocation,
+            onDismiss = { showOnlineUsersDialog = false },
+            onSelectUserOnMap = { user ->
+                showOnlineUsersDialog = false
+                onSelectCustomer(null)
+                if (user.id == uiState.currentUser?.id) {
+                    uiState.userLocation?.let { (lat, lng) ->
+                        mapView.controller.setZoom(16.0)
+                        mapView.controller.animateTo(GeoPoint(lat, lng))
+                    }
+                } else if (user.hasValidLocation) {
+                    selectedOnlineUser = user
+                    mapView.controller.setZoom(16.0)
+                    mapView.controller.animateTo(GeoPoint(user.latitude!!, user.longitude!!))
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun MapSelectedCustomerCard(
     customer: Customer,
     distanceKm: Double?,
+    isAdmin: Boolean,
     onClose: () -> Unit,
     onOpenDetail: () -> Unit,
     onMarkStatus: () -> Unit,
@@ -675,6 +1102,18 @@ private fun MapSelectedCustomerCard(
     var showZoomPhoto by remember { mutableStateOf(false) }
     val (effectivePhotoUrl, _) = remember(customer.housePhotoUrl, customer.latitude, customer.longitude) {
         LocationAndIntentHelper.resolveEffectiveLocationPhoto(customer)
+    }
+    val canEditInspection = !customer.isToCompleted || isAdmin
+    val headerTitle = if (customer.idPelanggan.isNotBlank()) {
+        "${customer.idPelanggan} - ${customer.name}"
+    } else {
+        customer.name
+    }
+    val dlpdSummary = buildString {
+        append("DLPD: ${customer.effectiveDlpdCategory}")
+        if (customer.subDlpd.isNotBlank()) {
+            append(" - ${customer.subDlpd}")
+        }
     }
 
     Card(
@@ -702,28 +1141,28 @@ private fun MapSelectedCustomerCard(
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = customer.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        CategoryBadge(customer.effectiveDlpdCategory)
-                    }
-                    if (customer.idPelanggan.isNotBlank() || customer.tarifDayaSummary.isNotBlank()) {
+                    Text(
+                        text = headerTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = dlpdSummary,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (customer.tarifDayaSummary.isNotBlank()) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = listOfNotNull(
-                                customer.idPelanggan.takeIf { it.isNotBlank() }?.let { "IDPEL: $it" },
-                                customer.tarifDayaSummary.takeIf { it.isNotBlank() }
-                            ).joinToString(" • "),
+                            text = customer.tarifDayaSummary,
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                            color = MaterialTheme.colorScheme.primary,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -770,42 +1209,92 @@ private fun MapSelectedCustomerCard(
                 }
             }
 
+            if (customer.isToCompleted) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = androidx.compose.ui.graphics.Color(0xFF16A34A).copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF16A34A).copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "PASTIKAN SUDAH DIPERIKSA & SUDAH ENTRI EPM",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = androidx.compose.ui.graphics.Color(0xFF15803D),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
             Spacer(modifier = Modifier.height(10.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                FilledTonalButton(
-                    onClick = onMarkStatus,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (customer.isToCompleted) {
-                            androidx.compose.ui.graphics.Color(0xFF16A34A).copy(alpha = 0.14f)
-                        } else {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        },
-                        contentColor = if (customer.isToCompleted) {
-                            androidx.compose.ui.graphics.Color(0xFF15803D)
-                        } else {
-                            MaterialTheme.colorScheme.onSecondaryContainer
+                if (canEditInspection) {
+                    FilledTonalButton(
+                        onClick = onMarkStatus,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (customer.isToCompleted) {
+                                androidx.compose.ui.graphics.Color(0xFF16A34A).copy(alpha = 0.14f)
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            contentColor = if (customer.isToCompleted) {
+                                androidx.compose.ui.graphics.Color(0xFF15803D)
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            }
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("preview_mark_to_button")
+                    ) {
+                        Icon(
+                            imageVector = if (customer.isToCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.TaskAlt,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (customer.isToCompleted) "Ubah Status" else "Tandai TO",
+                            maxLines = 1
+                        )
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("preview_locked_to_pill")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Terkunci (Admin)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
                         }
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("preview_mark_to_button")
-                ) {
-                    Icon(
-                        imageVector = if (customer.isToCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.TaskAlt,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (customer.isToCompleted) "Ubah Status" else "Tandai TO",
-                        maxLines = 1
-                    )
+                    }
                 }
                 Button(
                     onClick = onNavigate,
@@ -1171,5 +1660,299 @@ private fun createUserLocationDrawable(context: Context): BitmapDrawable {
     canvas.drawCircle(c, c, c * 0.40f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFF2563EB.toInt()
     })
+    return BitmapDrawable(context.resources, bitmap)
+}
+
+@Composable
+private fun MapSelectedOnlineUserCard(
+    user: UserAccount,
+    distanceKm: Double?,
+    onClose: () -> Unit,
+    onFocus: () -> Unit
+) {
+    val isAdminRole = user.role == UserRole.ADMIN
+    Card(
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.5.dp, androidx.compose.ui.graphics.Color(0xFF4338CA).copy(alpha = 0.45f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("map_online_user_preview_card")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                UserAvatar(
+                    fullName = user.fullName,
+                    profilePhotoUri = user.profilePhotoUri,
+                    isAdmin = isAdminRole,
+                    size = 46.dp
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = user.fullName,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = androidx.compose.ui.graphics.Color(0xFF16A34A).copy(alpha = 0.14f)
+                        ) {
+                            Text(
+                                text = "Tim Online",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = androidx.compose.ui.graphics.Color(0xFF15803D),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "@${user.username} • ${user.role.shortLabel}" +
+                            (distanceKm?.let { " • ${LocationAndIntentHelper.formatDistance(it)}" } ?: ""),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = androidx.compose.ui.graphics.Color(0xFF4338CA)
+                    )
+                    if (user.hasValidLocation) {
+                        val updatedLabel = if (user.locationUpdatedAtMs > 0L) {
+                            LocationAndIntentHelper.formatTimestamp(user.locationUpdatedAtMs)
+                        } else "Real-time"
+                        Text(
+                            text = "GPS: %.5f, %.5f • %s".format(
+                                java.util.Locale.US,
+                                user.latitude,
+                                user.longitude,
+                                updatedLabel
+                            ),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Tutup pratinjau user")
+                }
+            }
+
+            if (user.hasValidLocation) {
+                FilledTonalButton(
+                    onClick = onFocus,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                ) {
+                    Icon(Icons.Rounded.LocationSearching, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Pusatkan Peta ke Lokasi ${user.fullName}")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnlineUsersMapDialog(
+    onlineUsers: List<UserAccount>,
+    currentUserId: String?,
+    myLocation: Pair<Double, Double>?,
+    onDismiss: () -> Unit,
+    onSelectUserOnMap: (UserAccount) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.Group,
+                    contentDescription = null,
+                    tint = androidx.compose.ui.graphics.Color(0xFF4338CA)
+                )
+                Text("Tim Online Real-time (${onlineUsers.size})")
+            }
+        },
+        text = {
+            if (onlineUsers.isEmpty()) {
+                Text(
+                    text = "Belum ada user tim lain yang terdeteksi online.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 340.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(onlineUsers, key = { it.id }) { user ->
+                        val isSelf = user.id == currentUserId
+                        val hasGps = if (isSelf) myLocation != null || user.hasValidLocation else user.hasValidLocation
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (hasGps) Modifier.clickable { onSelectUserOnMap(user) } else Modifier)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(10.dp)
+                            ) {
+                                UserAvatar(
+                                    fullName = user.fullName,
+                                    profilePhotoUri = user.profilePhotoUri,
+                                    isAdmin = user.role == UserRole.ADMIN,
+                                    size = 38.dp
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = user.fullName + if (isSelf) " (Anda)" else "",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "@${user.username} • ${user.role.shortLabel}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = if (hasGps) "GPS Real-time Aktif • Ketuk untuk lihat" else "GPS belum tersedia",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasGps) {
+                                            androidx.compose.ui.graphics.Color(0xFF15803D)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                                if (hasGps) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.LocationSearching,
+                                        contentDescription = "Fokus di peta",
+                                        tint = androidx.compose.ui.graphics.Color(0xFF4338CA),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Tutup")
+            }
+        }
+    )
+}
+
+/**
+ * Distinct team member marker icon on OSM Map (indigo/purple rounded diamond/badge + "@username" pill)
+ * so live team positions are unmistakably separate from circular/teardrop TO customer pins.
+ */
+private fun createOnlineUserPinDrawable(
+    context: Context,
+    fullName: String,
+    username: String,
+    isAdmin: Boolean,
+    isSelected: Boolean
+): BitmapDrawable {
+    val density = context.resources.displayMetrics.density
+    val badgeSize = (if (isSelected) 38 else 32) * density
+    val labelText = "@${username.ifBlank { fullName }.take(12)}"
+
+    val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 10f * density
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    val labelTextWidth = labelPaint.measureText(labelText)
+    val pillW = (labelTextWidth + 14f * density).coerceAtLeast(badgeSize + 10f * density)
+    val pillH = 18f * density
+    val totalW = kotlin.math.ceil(maxOf(badgeSize * 1.4f, pillW + 6f * density).toDouble()).toInt()
+    val totalH = kotlin.math.ceil((badgeSize + pillH + 10f * density).toDouble()).toInt()
+
+    val bitmap = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    val cx = totalW / 2f
+    val cy = badgeSize * 0.56f
+    val primaryColor = if (isAdmin) 0xFF7C3AED.toInt() else 0xFF4338CA.toInt()
+
+    // Outer glow for selected team user
+    if (isSelected) {
+        canvas.drawCircle(cx, cy, badgeSize * 0.68f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = primaryColor
+            alpha = 80
+        })
+    }
+
+    // Rounded square avatar container (distinct shape vs customer circular teardrop)
+    val half = badgeSize * 0.45f
+    val rect = RectF(cx - half, cy - half, cx + half, cy + half)
+    val corner = 9f * density
+    canvas.drawRoundRect(rect, corner, corner, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = primaryColor
+    })
+    canvas.drawRoundRect(rect, corner, corner, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 2.2f * density
+    })
+
+    val initial = fullName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "U"
+    val initialPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = badgeSize * 0.46f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    val iy = cy - (initialPaint.descent() + initialPaint.ascent()) / 2f
+    canvas.drawText(initial, cx, iy, initialPaint)
+
+    // Bright green live online dot in top-right corner
+    val dotR = 4.6f * density
+    val dotX = cx + half - 1f * density
+    val dotY = cy - half + 1f * density
+    canvas.drawCircle(dotX, dotY, dotR + 1.5f * density, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+    })
+    canvas.drawCircle(dotX, dotY, dotR, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF22C55E.toInt()
+    })
+
+    // Pill label with @username underneath
+    val pillTop = cy + half + 3f * density
+    val pillRect = RectF(cx - pillW / 2f, pillTop, cx + pillW / 2f, pillTop + pillH)
+    canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF1E1B4B.toInt()
+    })
+    canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+    })
+    val ly = pillRect.centerY() - (labelPaint.descent() + labelPaint.ascent()) / 2f
+    canvas.drawText(labelText, cx, ly, labelPaint)
+
     return BitmapDrawable(context.resources, bitmap)
 }
