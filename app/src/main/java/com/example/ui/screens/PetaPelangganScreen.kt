@@ -136,8 +136,8 @@ import java.io.File
 import kotlin.math.min
 
 private const val MAX_RENDERED_MAP_ITEMS = 180
-private const val DEFAULT_MAP_RADIUS_KM = 5.0
-private const val INITIAL_USER_AUTO_ZOOM = 14.5
+private const val DEFAULT_MAP_RADIUS_KM = 1.0
+private const val INITIAL_USER_AUTO_ZOOM = 15.5
 
 private data class MapFilteredPins(
     val allMappable: List<Customer> = emptyList(),
@@ -942,7 +942,7 @@ fun PetaPelangganScreen(
                     modifier = Modifier
                         .weight(1f)
                         .minimumInteractiveComponentSize()
-                        .testTag("map_mode_nearby_5km")
+                        .testTag("map_mode_nearby_1km")
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -958,9 +958,9 @@ fun PetaPelangganScreen(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (isNearbyActive && uiState.userLocation != null) {
-                                "Terdekat ≤ 5 km (${displayedMappableCustomers.size})"
+                                "Terdekat ≤ 1 km (${displayedMappableCustomers.size})"
                             } else {
-                                "Terdekat ≤ 5 km"
+                                "Terdekat ≤ 1 km"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
@@ -1181,7 +1181,7 @@ fun PetaPelangganScreen(
                         contentDescription = if (showAllCustomersOnMap) {
                             "Lihat semua pin pelanggan"
                         } else {
-                            "Paskan pin TO dalam radius 5 km"
+                            "Paskan pin TO dalam radius 1 km"
                         }
                     )
                 }
@@ -1294,9 +1294,9 @@ fun PetaPelangganScreen(
                                     allMappableCustomers.isEmpty() ->
                                         "Belum ada titik koordinat TO P2TL • ${uiState.onlineUsersCount} tim online"
                                     !showAllCustomersOnMap && uiState.searchQuery.isBlank() && uiState.userLocation == null ->
-                                        "Menunggu GPS untuk TO radius 5 km • Pilih Lihat Semua TO jika perlu"
+                                        "Menunggu GPS untuk TO radius 1 km • Pilih Lihat Semua TO jika perlu"
                                     !showAllCustomersOnMap && uiState.searchQuery.isBlank() ->
-                                        "Radius 5 km: ${displayedMappableCustomers.size} dari ${allMappableCustomers.size} TO • ${uiState.completedCount} selesai • $onlineGpsCount tim GPS"
+                                        "Radius 1 km: ${displayedMappableCustomers.size} dari ${allMappableCustomers.size} TO • ${uiState.completedCount} selesai • $onlineGpsCount tim GPS"
                                     else ->
                                         "Semua TO: ${displayedMappableCustomers.size} terpetakan • ${uiState.completedCount} TO selesai • $onlineGpsCount tim GPS"
                                 }
