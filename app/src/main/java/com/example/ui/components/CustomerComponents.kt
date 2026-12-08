@@ -129,7 +129,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
-import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.example.R
 import com.example.data.gsheet.GoogleSheetUrlParser
@@ -397,22 +396,12 @@ fun HousePhotoPreviewBox(
     var candidateIdx by remember(customer?.id, housePhotoUrl, customer?.latitude, customer?.longitude) {
         mutableIntStateOf(0)
     }
+    var allCandidatesFailed by remember(customer?.id, housePhotoUrl, customer?.latitude, customer?.longitude) {
+        mutableStateOf(false)
+    }
     val activeCandidate = candidates.getOrNull(candidateIdx)
     val model = remember(activeCandidate?.url) {
         activeCandidate?.url?.let { ImageStorageHelper.resolveDisplayImageModel(it) }
-    }
-    val imageRequest = remember(model, context) {
-        model?.let { resolvedModel ->
-            ImageRequest.Builder(context)
-                .data(resolvedModel)
-                .apply {
-                    if (resolvedModel is String && resolvedModel.startsWith("http", ignoreCase = true)) {
-                        addHeader("User-Agent", "TOPCER-P2TL-Cicurug/2.1 (Android)")
-                    }
-                }
-                .crossfade(true)
-                .build()
-        }
     }
 
     Surface(
@@ -420,58 +409,44 @@ fun HousePhotoPreviewBox(
         color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = modifier.let { m ->
-            if (onClick != null && imageRequest != null) m.clickable(onClick = onClick) else m
+            if (onClick != null && model != null && !allCandidatesFailed) m.clickable(onClick = onClick) else m
         }
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             val boxWidthPx = constraints.maxWidth
             val boxHeightPx = constraints.maxHeight
-            if (imageRequest != null && activeCandidate != null) {
-                SubcomposeAsyncImage(
+            val targetW = if (boxWidthPx in 1..2048) boxWidthPx.coerceIn(96, 720) else 256
+            val targetH = if (boxHeightPx in 1..2048) boxHeightPx.coerceIn(96, 720) else 256
+            val isCompactThumb = targetW <= 220 && targetH <= 220
+
+            val imageRequest = remember(model, context, targetW, targetH, isCompactThumb) {
+                model?.let { resolvedModel ->
+                    ImageRequest.Builder(context)
+                        .data(resolvedModel)
+                        .size(targetW, targetH)
+                        .allowRgb565(true)
+                        .apply {
+                            if (resolvedModel is String && resolvedModel.startsWith("http", ignoreCase = true)) {
+                                addHeader("User-Agent", "TOPCER-P2TL-Cicurug/2.1 (Android)")
+                            }
+                            if (!isCompactThumb) {
+                                crossfade(120)
+                            }
+                        }
+                        .build()
+                }
+            }
+
+            if (imageRequest != null && activeCandidate != null && !allCandidatesFailed) {
+                AsyncImage(
                     model = imageRequest,
                     contentDescription = "Foto lokasi $customerName",
                     contentScale = ContentScale.Crop,
-                    loading = {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(MaterialTheme.colorScheme.surfaceVariant),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp
-                            )
-                        }
-                    },
-                    error = {
+                    onError = {
                         if (candidateIdx + 1 < candidates.size) {
-                            LaunchedEffect(candidateIdx) {
-                                candidateIdx += 1
-                            }
+                            candidateIdx += 1
                         } else {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Map,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = if (customer?.hasValidCoordinates == true) customer.geotagString else "Foto Gagal Dimuat",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            allCandidatesFailed = true
                         }
                     },
                     modifier = Modifier.fillMaxSize()
@@ -544,6 +519,27 @@ fun HousePhotoPreviewBox(
                             )
                         }
                     }
+                }
+            } else if (allCandidatesFailed) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Map,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (customer?.hasValidCoordinates == true) customer.geotagString else "Foto Gagal Dimuat",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             } else {
                 Column(
@@ -773,15 +769,19 @@ fun CustomerCard(
     val context = LocalContext.current
     val dlpdCategory = customer.effectiveDlpdCategory
     val canEditInspection = !customer.isToCompleted || isAdmin
-    val headerTitle = if (customer.idPelanggan.isNotBlank()) {
-        "${customer.idPelanggan} - ${customer.name}"
-    } else {
-        customer.name
+    val headerTitle = remember(customer.idPelanggan, customer.name) {
+        if (customer.idPelanggan.isNotBlank()) {
+            "${customer.idPelanggan} - ${customer.name}"
+        } else {
+            customer.name
+        }
     }
-    val dlpdSummary = buildString {
-        append("DLPD: $dlpdCategory")
-        if (customer.subDlpd.isNotBlank()) {
-            append(" - ${customer.subDlpd}")
+    val dlpdSummary = remember(dlpdCategory, customer.subDlpd) {
+        buildString {
+            append("DLPD: $dlpdCategory")
+            if (customer.subDlpd.isNotBlank()) {
+                append(" - ${customer.subDlpd}")
+            }
         }
     }
 

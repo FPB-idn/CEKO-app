@@ -91,6 +91,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -135,6 +136,14 @@ import java.io.File
 import kotlin.math.min
 
 private const val MAX_RENDERED_MAP_ITEMS = 180
+private const val DEFAULT_MAP_RADIUS_KM = 5.0
+private const val INITIAL_USER_AUTO_ZOOM = 14.5
+
+private data class MapFilteredPins(
+    val allMappable: List<Customer> = emptyList(),
+    val visibleOnMap: List<Customer> = emptyList(),
+    val isRadiusFiltered: Boolean = false
+)
 
 private enum class MapLayerStyle(val label: String) {
     GOOGLE_STREETS("Google Maps"),
@@ -207,12 +216,16 @@ fun PetaPelangganScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Configure osmdroid tile cache strictly inside internal cacheDir (no storage permissions)
+    // Configure osmdroid tile cache strictly inside internal cacheDir with low-end friendly bounds
     remember(context) {
         Configuration.getInstance().apply {
             userAgentValue = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 TOPCER/2.1"
             osmdroidBasePath = context.cacheDir
             osmdroidTileCache = File(context.cacheDir, "osmdroid/tiles").apply { mkdirs() }
+            tileFileSystemCacheMaxBytes = 48L * 1024L * 1024L
+            tileFileSystemCacheTrimBytes = 32L * 1024L * 1024L
+            tileDownloadThreads = 3
+            tileFileSystemThreads = 2
         }
         true
     }
@@ -224,9 +237,10 @@ fun PetaPelangganScreen(
         MapView(context).apply {
             setTileSource(GoogleStreetsTileSource)
             setMultiTouchControls(true)
+            setFlingEnabled(true)
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
-            controller.setZoom(11.5)
-            // Default center: Jakarta / Cicurug until customer pins or user GPS loads
+            controller.setZoom(12.5)
+            // Default center: Cicurug until customer pins or user GPS loads
             controller.setCenter(GeoPoint(-6.783, 106.783))
         }
     }
@@ -241,11 +255,14 @@ fun PetaPelangganScreen(
         mapView.invalidate()
     }
 
+    var showAllCustomersOnMap by remember { mutableStateOf(false) }
+    var hasAutoZoomedToUser by remember { mutableStateOf(false) }
     var hasCenteredInitialPins by remember { mutableStateOf(false) }
+    var hasPromptedLocationPermission by remember { mutableStateOf(false) }
     var currentBoundingBox by remember { mutableStateOf<BoundingBox?>(null) }
-    var currentZoom by remember { mutableDoubleStateOf(11.5) }
+    var currentZoom by remember { mutableDoubleStateOf(12.5) }
     var renderedPinCount by remember { mutableIntStateOf(0) }
-    val drawableCache = remember { LruCache<String, BitmapDrawable>(220) }
+    val drawableCache = remember { LruCache<String, BitmapDrawable>(140) }
     val userMarkerDrawable = remember(context) { createUserLocationDrawable(context) }
 
     var dlpdDropdownExpanded by remember { mutableStateOf(false) }
@@ -273,9 +290,23 @@ fun PetaPelangganScreen(
         }
     }
 
-    // Stream continuous live GPS coordinates to share real-time user marker on map
+    // Prompt once on initial map entry if GPS permission isn't granted yet so 5 km radius & auto-zoom work immediately
+    LaunchedEffect(Unit) {
+        if (!hasLocationPermission && !hasPromptedLocationPermission) {
+            hasPromptedLocationPermission = true
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+
+    // Fetch current fix + stream continuous live GPS coordinates
     LaunchedEffect(hasLocationPermission) {
         if (hasLocationPermission) {
+            onRefreshLocation()
             LocationAndIntentHelper.observeLocationUpdates(context).collect { (lat, lng) ->
                 onLiveLocationUpdate(lat, lng)
             }
@@ -327,23 +358,88 @@ fun PetaPelangganScreen(
         }
     }
 
-    val mappableCustomers = remember(uiState.filteredCustomers) {
-        uiState.filteredCustomers.filter { it.hasValidCoordinates }
+    // Offload mappable + <= 5 km radius spatial filtering to Dispatchers.Default so UI thread stays fluid on low-end devices.
+    val mapFilteredPins by produceState(
+        initialValue = MapFilteredPins(),
+        uiState.filteredCustomers,
+        uiState.userLocation,
+        showAllCustomersOnMap,
+        uiState.searchQuery,
+        uiState.selectedCustomer?.id
+    ) {
+        val customers = uiState.filteredCustomers
+        val userLoc = uiState.userLocation
+        val showAll = showAllCustomersOnMap
+        val hasSearch = uiState.searchQuery.isNotBlank()
+        val selectedId = uiState.selectedCustomer?.id
+
+        value = withContext(Dispatchers.Default) {
+            val allMappable = customers.filter { it.hasValidCoordinates }
+            if (showAll || hasSearch) {
+                MapFilteredPins(
+                    allMappable = allMappable,
+                    visibleOnMap = allMappable,
+                    isRadiusFiltered = false
+                )
+            } else if (userLoc != null) {
+                val nearby = LocationAndIntentHelper.filterCustomersWithinRadiusKm(
+                    customers = allMappable,
+                    centerLat = userLoc.first,
+                    centerLng = userLoc.second,
+                    maxRadiusKm = DEFAULT_MAP_RADIUS_KM
+                )
+                val visible = if (selectedId != null && nearby.none { it.id == selectedId }) {
+                    val focused = allMappable.find { it.id == selectedId }
+                    if (focused != null) nearby + focused else nearby
+                } else {
+                    nearby
+                }
+                MapFilteredPins(
+                    allMappable = allMappable,
+                    visibleOnMap = visible,
+                    isRadiusFiltered = true
+                )
+            } else {
+                val visible = if (selectedId != null) {
+                    listOfNotNull(allMappable.find { it.id == selectedId })
+                } else {
+                    emptyList()
+                }
+                MapFilteredPins(
+                    allMappable = allMappable,
+                    visibleOnMap = visible,
+                    isRadiusFiltered = true
+                )
+            }
+        }
+    }
+    val allMappableCustomers = mapFilteredPins.allMappable
+    val displayedMappableCustomers = mapFilteredPins.visibleOnMap
+
+    // Auto-zoom directly to the user's GPS position as soon as GPS location becomes available
+    LaunchedEffect(uiState.userLocation, showAllCustomersOnMap, uiState.focusedMapCustomerId) {
+        val userLoc = uiState.userLocation ?: return@LaunchedEffect
+        if (!hasAutoZoomedToUser && !showAllCustomersOnMap && uiState.focusedMapCustomerId == null) {
+            mapView.controller.setZoom(INITIAL_USER_AUTO_ZOOM)
+            mapView.controller.animateTo(GeoPoint(userLoc.first, userLoc.second))
+            hasAutoZoomedToUser = true
+            hasCenteredInitialPins = true
+        }
     }
 
-    // Center map once when customer pins first load
-    LaunchedEffect(mappableCustomers.isNotEmpty()) {
-        if (!hasCenteredInitialPins && mappableCustomers.isNotEmpty()) {
-            fitMapToCustomers(mapView, mappableCustomers)
+    // Center all pins only when user explicitly chooses "Lihat Semua TO" and initial auto-zoom hasn't happened
+    LaunchedEffect(showAllCustomersOnMap, allMappableCustomers.isNotEmpty()) {
+        if (showAllCustomersOnMap && !hasCenteredInitialPins && allMappableCustomers.isNotEmpty()) {
+            fitMapToCustomers(mapView, allMappableCustomers)
             hasCenteredInitialPins = true
         }
     }
 
     // Viewport bounding-box filtering + spatial grid clustering on Dispatchers.Default for 100k scalability.
-    // Separated from frequent GPS / online-user presence updates so 40k pins are never re-clustered on GPS ticks.
+    // Separated from frequent GPS / online-user presence updates so pins are never re-clustered on GPS ticks.
     var renderNodes by remember { mutableStateOf<List<MapRenderNode>>(emptyList()) }
     LaunchedEffect(
-        mappableCustomers,
+        displayedMappableCustomers,
         currentBoundingBox,
         currentZoom,
         uiState.selectedCustomer?.id
@@ -351,7 +447,7 @@ fun PetaPelangganScreen(
         val selectedId = uiState.selectedCustomer?.id
         val computed = withContext(Dispatchers.Default) {
             buildClusteredMapNodes(
-                customers = mappableCustomers,
+                customers = displayedMappableCustomers,
                 viewport = currentBoundingBox,
                 selectedCustomerId = selectedId
             )
@@ -482,10 +578,22 @@ fun PetaPelangganScreen(
     }
 
     // Focus specific customer when triggered from Customer List ("Lihat di Peta")
-    LaunchedEffect(uiState.focusedMapCustomerId, mappableCustomers) {
+    LaunchedEffect(uiState.focusedMapCustomerId, allMappableCustomers) {
         val targetId = uiState.focusedMapCustomerId ?: return@LaunchedEffect
-        val target = mappableCustomers.find { it.id == targetId }
+        val target = allMappableCustomers.find { it.id == targetId }
         if (target != null && target.hasValidCoordinates) {
+            val userLoc = uiState.userLocation
+            val outsideRadius = userLoc == null || LocationAndIntentHelper.distanceKm(
+                userLoc.first,
+                userLoc.second,
+                target.latitude!!,
+                target.longitude!!
+            ) > DEFAULT_MAP_RADIUS_KM
+            if (outsideRadius && !showAllCustomersOnMap) {
+                showAllCustomersOnMap = true
+            }
+            hasAutoZoomedToUser = true
+            hasCenteredInitialPins = true
             mapView.controller.setZoom(16.0)
             mapView.controller.animateTo(GeoPoint(target.latitude!!, target.longitude!!))
             onClearMapFocus()
@@ -791,6 +899,129 @@ fun PetaPelangganScreen(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val isNearbyActive = !showAllCustomersOnMap
+                Surface(
+                    onClick = {
+                        showAllCustomersOnMap = false
+                        val loc = uiState.userLocation
+                        if (loc != null) {
+                            hasAutoZoomedToUser = true
+                            mapView.controller.setZoom(INITIAL_USER_AUTO_ZOOM)
+                            mapView.controller.animateTo(GeoPoint(loc.first, loc.second))
+                        } else if (LocationAndIntentHelper.hasLocationPermission(context)) {
+                            hasLocationPermission = true
+                            onRefreshLocation()
+                        } else {
+                            locationPermissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                                )
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isNearbyActive) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
+                    },
+                    shadowElevation = 3.dp,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isNearbyActive) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("map_mode_nearby_5km")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MyLocation,
+                            contentDescription = null,
+                            tint = if (isNearbyActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isNearbyActive && uiState.userLocation != null) {
+                                "Terdekat ≤ 5 km (${displayedMappableCustomers.size})"
+                            } else {
+                                "Terdekat ≤ 5 km"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isNearbyActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = {
+                        showAllCustomersOnMap = true
+                        if (allMappableCustomers.isNotEmpty()) {
+                            fitMapToCustomers(mapView, allMappableCustomers)
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (showAllCustomersOnMap) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
+                    },
+                    shadowElevation = 3.dp,
+                    border = BorderStroke(
+                        1.dp,
+                        if (showAllCustomersOnMap) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("map_mode_all_to")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ZoomOutMap,
+                            contentDescription = null,
+                            tint = if (showAllCustomersOnMap) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (allMappableCustomers.isNotEmpty()) {
+                                "Lihat Semua TO (${allMappableCustomers.size})"
+                            } else {
+                                "Lihat Semua TO"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (showAllCustomersOnMap) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
 
         // Right-Side Floating Google Maps-Style Controls
@@ -935,9 +1166,9 @@ fun PetaPelangganScreen(
                 Icon(Icons.Rounded.MyLocation, contentDescription = "Pusatkan ke lokasi saya")
             }
 
-            if (mappableCustomers.isNotEmpty()) {
+            if (displayedMappableCustomers.isNotEmpty()) {
                 SmallFloatingActionButton(
-                    onClick = { fitMapToCustomers(mapView, mappableCustomers) },
+                    onClick = { fitMapToCustomers(mapView, displayedMappableCustomers) },
                     containerColor = MaterialTheme.colorScheme.surface,
                     contentColor = MaterialTheme.colorScheme.onSurface,
                     elevation = FloatingActionButtonDefaults.elevation(4.dp),
@@ -945,7 +1176,14 @@ fun PetaPelangganScreen(
                         .minimumInteractiveComponentSize()
                         .testTag("map_fit_all_button")
                 ) {
-                    Icon(Icons.Rounded.ZoomOutMap, contentDescription = "Lihat semua pin pelanggan")
+                    Icon(
+                        imageVector = Icons.Rounded.ZoomOutMap,
+                        contentDescription = if (showAllCustomersOnMap) {
+                            "Lihat semua pin pelanggan"
+                        } else {
+                            "Paskan pin TO dalam radius 5 km"
+                        }
+                    )
                 }
             }
         }
@@ -1052,12 +1290,18 @@ fun PetaPelangganScreen(
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                             ) {
                                 val onlineGpsCount = uiState.onlineUsers.count { it.hasValidLocation }
-                                Text(
-                                    text = if (mappableCustomers.isEmpty()) {
+                                val statusSummary = when {
+                                    allMappableCustomers.isEmpty() ->
                                         "Belum ada titik koordinat TO P2TL • ${uiState.onlineUsersCount} tim online"
-                                    } else {
-                                        "${mappableCustomers.size} terpetakan • ${uiState.completedCount} TO selesai • $onlineGpsCount tim GPS"
-                                    },
+                                    !showAllCustomersOnMap && uiState.searchQuery.isBlank() && uiState.userLocation == null ->
+                                        "Menunggu GPS untuk TO radius 5 km • Pilih Lihat Semua TO jika perlu"
+                                    !showAllCustomersOnMap && uiState.searchQuery.isBlank() ->
+                                        "Radius 5 km: ${displayedMappableCustomers.size} dari ${allMappableCustomers.size} TO • ${uiState.completedCount} selesai • $onlineGpsCount tim GPS"
+                                    else ->
+                                        "Semua TO: ${displayedMappableCustomers.size} terpetakan • ${uiState.completedCount} TO selesai • $onlineGpsCount tim GPS"
+                                }
+                                Text(
+                                    text = statusSummary,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)

@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.gsheet.CsvParser
@@ -58,6 +59,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.BufferedWriter
+import java.io.File
 import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -228,6 +230,12 @@ class CustomerViewModel(
     private var lastGpsPushMs = 0L
     @Volatile
     private var lastPushedGpsCoords: Pair<Double, Double>? = null
+    @Volatile
+    private var cachedDefaultSortInputRef: List<Customer>? = null
+    @Volatile
+    private var cachedDefaultSortOutput: List<Customer> = emptyList()
+    @Volatile
+    private var lastPresenceTickUiMs: Long = 0L
 
     private val rawCustomerSummaryFlow: Flow<RawCustomerSummary> = rawCustomersState
         .map { customers ->
@@ -305,7 +313,18 @@ class CustomerViewModel(
         }
 
         val sorted = when (filters.sortOption) {
-            CustomerSortOption.NAME_ASC -> filtered.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            CustomerSortOption.NAME_ASC -> {
+                if (filtered === customers && cachedDefaultSortInputRef === customers) {
+                    cachedDefaultSortOutput
+                } else {
+                    val res = filtered.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+                    if (filtered === customers) {
+                        cachedDefaultSortInputRef = customers
+                        cachedDefaultSortOutput = res
+                    }
+                    res
+                }
+            }
             CustomerSortOption.IDPEL_ASC -> filtered.sortedWith(
                 compareBy(String.CASE_INSENSITIVE_ORDER) { it.idPelanggan.ifBlank { it.id } }
             )
@@ -2216,17 +2235,18 @@ class CustomerViewModel(
     fun exportInspectedCustomersToUri(uri: Uri, asExcel: Boolean) {
         if (!requireAdmin()) return
         viewModelScope.launch {
-            val inspected = uiState.value.allCustomers.filter { it.isToCompleted }
-            if (inspected.isEmpty()) {
+            val allCustomers = uiState.value.allCustomers
+            val inspectedCount = allCustomers.count { it.isToCompleted }
+            if (inspectedCount == 0) {
                 showSnackbar("Belum ada pelanggan TO yang sudah diperiksa untuk diekspor.")
                 return@launch
             }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val content = if (asExcel) {
-                        CsvParser.exportInspectedCustomersToExcelXml(inspected)
+                        CsvParser.exportInspectedCustomersToExcelXml(allCustomers)
                     } else {
-                        CsvParser.exportInspectedCustomersToCsv(inspected)
+                        CsvParser.exportInspectedCustomersToCsv(allCustomers)
                     }
                     getApplication<Application>().contentResolver
                         .openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(content) }
@@ -2236,10 +2256,57 @@ class CustomerViewModel(
             result.fold(
                 onSuccess = {
                     val fmt = if (asExcel) "Excel (.xls)" else "CSV (.csv)"
-                    showSnackbar("Laporan ${inspected.size} TO terperiksa diekspor ke $fmt.")
+                    showSnackbar("Laporan $inspectedCount dari ${allCustomers.size} TO diekspor ke $fmt.")
                 },
                 onFailure = { err ->
                     showSnackbar(err.message ?: "Gagal mengekspor laporan pemeriksaan TO.")
+                }
+            )
+        }
+    }
+
+    fun shareInspectedCustomersReport(asExcel: Boolean) {
+        if (!requireAdmin()) return
+        viewModelScope.launch {
+            val allCustomers = uiState.value.allCustomers
+            val inspectedCount = allCustomers.count { it.isToCompleted }
+            if (inspectedCount == 0) {
+                showSnackbar("Belum ada pelanggan TO yang sudah diperiksa untuk dibagikan.")
+                return@launch
+            }
+            val app = getApplication<Application>()
+            val dateStamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+            val ext = if (asExcel) "xls" else "csv"
+            val mimeType = if (asExcel) "application/vnd.ms-excel" else "text/csv"
+            val fileName = "report_to_terperiksa_$dateStamp.$ext"
+
+            val shareResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val content = if (asExcel) {
+                        CsvParser.exportInspectedCustomersToExcelXml(allCustomers)
+                    } else {
+                        CsvParser.exportInspectedCustomersToCsv(allCustomers)
+                    }
+                    val reportsDir = File(app.cacheDir, "reports").apply { mkdirs() }
+                    reportsDir.listFiles()?.forEach { oldFile ->
+                        if (oldFile.isFile) oldFile.delete()
+                    }
+                    val outFile = File(reportsDir, fileName)
+                    outFile.writeText(content, Charsets.UTF_8)
+                    FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", outFile)
+                }
+            }
+            shareResult.fold(
+                onSuccess = { uri ->
+                    LocationAndIntentHelper.shareReportFile(
+                        context = app,
+                        fileUri = uri,
+                        fileName = fileName,
+                        mimeType = mimeType
+                    )
+                },
+                onFailure = { err ->
+                    showSnackbar(err.message ?: "Gagal menyiapkan file laporan untuk dibagikan.")
                 }
             )
         }
@@ -3133,7 +3200,10 @@ class CustomerViewModel(
                 val user = uiState.value.currentUser ?: continue
                 if (!networkMonitor.checkConnectivityNow()) continue
                 val nowMs = System.currentTimeMillis()
-                transientState.update { it.copy(presenceNowMs = nowMs) }
+                if (nowMs - lastPresenceTickUiMs >= 25_000L) {
+                    lastPresenceTickUiMs = nowMs
+                    transientState.update { it.copy(presenceNowMs = nowMs) }
+                }
 
                 val sqlCfg = ensureSqlConfigReady(sqlPrefsStore.sqlConfigFlow.first())
                 if (!sqlCfg.isConfigured) continue

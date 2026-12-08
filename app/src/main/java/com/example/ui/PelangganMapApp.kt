@@ -559,6 +559,7 @@ private fun AuthenticatedPelangganShell(
                                 onExportCsvFileToSql = viewModel::exportCsvUriToSqlUri,
                                 onExportAccountDb = viewModel::exportAccountDatabaseToUri,
                                 onExportInspectedCustomers = viewModel::exportInspectedCustomersToUri,
+                                onShareInspectedReport = viewModel::shareInspectedCustomersReport,
                                 onUpdateSqlConfig = { url, token, syncNow, onDone ->
                                     viewModel.updateSqlConfigAndSync(url, token, syncNow, onDone)
                                 },

@@ -67,6 +67,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -180,6 +182,7 @@ fun AdminMenuScreen(
     onExportCsvFileToSql: (sourceCsvUri: Uri, targetSqlUri: Uri, includeAccounts: Boolean, alsoSyncToOnlineDb: Boolean) -> Unit,
     onExportAccountDb: (Uri) -> Unit,
     onExportInspectedCustomers: (Uri, Boolean) -> Unit = { _, _ -> },
+    onShareInspectedReport: (Boolean) -> Unit = {},
     onUpdateSqlConfig: (endpointUrl: String, authToken: String, syncNow: Boolean, onDone: () -> Unit) -> Unit,
     onShareDatabaseFile: () -> Unit,
     onRefreshSync: () -> Unit,
@@ -270,6 +273,7 @@ fun AdminMenuScreen(
     var reportSearchQuery by remember { mutableStateOf("") }
     var reportStatusFilter by remember { mutableStateOf<ToInspectionStatus?>(null) }
     var reportVisibleLimit by remember(reportSearchQuery, reportStatusFilter) { mutableIntStateOf(80) }
+    var shareReportMenuExpanded by remember { mutableStateOf(false) }
 
     val exportInspectedExcelLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/vnd.ms-excel")
@@ -1411,7 +1415,7 @@ fun AdminMenuScreen(
                                 ) {
                                     Icon(Icons.Rounded.TableChart, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Ekspor Excel (.xls)", maxLines = 1)
+                                    Text("Ekspor Excel", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -1425,9 +1429,57 @@ fun AdminMenuScreen(
                                 ) {
                                     Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Ekspor CSV (.csv)", maxLines = 1)
+                                    Text("Ekspor CSV", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
+
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                FilledTonalButton(
+                                    onClick = { shareReportMenuExpanded = true },
+                                    enabled = reportSummary.completedCount > 0,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("report_share_button")
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Bagikan Laporan (Excel / CSV)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                DropdownMenu(
+                                    expanded = shareReportMenuExpanded,
+                                    onDismissRequest = { shareReportMenuExpanded = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Bagikan sebagai Excel (.xls)") },
+                                        leadingIcon = {
+                                            Icon(Icons.Rounded.TableChart, contentDescription = null)
+                                        },
+                                        onClick = {
+                                            shareReportMenuExpanded = false
+                                            onShareInspectedReport(true)
+                                        },
+                                        modifier = Modifier.testTag("report_share_excel_item")
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Bagikan sebagai CSV (.csv)") },
+                                        leadingIcon = {
+                                            Icon(Icons.Rounded.Description, contentDescription = null)
+                                        },
+                                        onClick = {
+                                            shareReportMenuExpanded = false
+                                            onShareInspectedReport(false)
+                                        },
+                                        modifier = Modifier.testTag("report_share_csv_item")
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "File ekspor & bagikan sudah memuat Rekap Total TO (${reportSummary.totalCustomers}), Total Diperiksa (${reportSummary.completedCount}), dan rincian Kriteria Periksa.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }

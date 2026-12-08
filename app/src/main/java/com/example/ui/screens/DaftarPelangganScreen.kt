@@ -137,12 +137,15 @@ fun DaftarPelangganScreen(
                         text = "Data TO P2TL",
                         style = MaterialTheme.typography.headlineMedium
                     )
-                    Text(
-                        text = if (uiState.config.isConnected) {
+                    val syncTimeLabel = remember(uiState.config.isConnected, uiState.config.lastSyncEpochMs) {
+                        if (uiState.config.isConnected) {
                             "ULP CICURUG • Sinkron: ${LocationAndIntentHelper.formatTimestamp(uiState.config.lastSyncEpochMs)}"
                         } else {
                             "Peta dan database TO P2TL ULP CICURUG"
-                        },
+                        }
+                    }
+                    Text(
+                        text = syncTimeLabel,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -652,16 +655,20 @@ fun DaftarPelangganScreen(
                     ) {
                         items(
                             items = visibleCustomers,
-                            key = { it.id }
+                            key = { it.id },
+                            contentType = { "customer_card" }
                         ) { customer ->
-                            val dist = if (uiState.userLocation != null && customer.hasValidCoordinates) {
-                                LocationAndIntentHelper.distanceKm(
-                                    uiState.userLocation.first,
-                                    uiState.userLocation.second,
-                                    customer.latitude!!,
-                                    customer.longitude!!
-                                )
-                            } else null
+                            val userLoc = uiState.userLocation
+                            val dist = remember(customer.id, customer.latitude, customer.longitude, userLoc) {
+                                if (userLoc != null && customer.hasValidCoordinates) {
+                                    LocationAndIntentHelper.distanceKm(
+                                        userLoc.first,
+                                        userLoc.second,
+                                        customer.latitude!!,
+                                        customer.longitude!!
+                                    )
+                                } else null
+                            }
 
                             CustomerCard(
                                 customer = customer,

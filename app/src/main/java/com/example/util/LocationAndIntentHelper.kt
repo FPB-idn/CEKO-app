@@ -306,6 +306,38 @@ object LocationAndIntentHelper {
         return earthRadiusKm * c
     }
 
+    /**
+     * Filters mapped customers within [maxRadiusKm] of ([centerLat], [centerLng]) using a fast
+     * bounding-box rejection pass before exact Haversine distance computation.
+     */
+    fun filterCustomersWithinRadiusKm(
+        customers: List<Customer>,
+        centerLat: Double,
+        centerLng: Double,
+        maxRadiusKm: Double = 5.0
+    ): List<Customer> {
+        if (customers.isEmpty() || maxRadiusKm <= 0.0) return emptyList()
+        val latDelta = maxRadiusKm / 110.5
+        val cosLat = cos(Math.toRadians(centerLat)).coerceAtLeast(0.15)
+        val lngDelta = maxRadiusKm / (111.32 * cosLat)
+        val minLat = centerLat - latDelta
+        val maxLat = centerLat + latDelta
+        val minLng = centerLng - lngDelta
+        val maxLng = centerLng + lngDelta
+
+        val result = ArrayList<Customer>(minOf(customers.size, 512))
+        for (c in customers) {
+            val lat = c.latitude ?: continue
+            val lng = c.longitude ?: continue
+            if (!c.hasValidCoordinates) continue
+            if (lat < minLat || lat > maxLat || lng < minLng || lng > maxLng) continue
+            if (distanceKm(centerLat, centerLng, lat, lng) <= maxRadiusKm) {
+                result.add(c)
+            }
+        }
+        return result
+    }
+
     fun formatDistance(km: Double): String {
         return if (km < 1.0) {
             "${(km * 1000).toInt()} m"
@@ -417,19 +449,33 @@ object LocationAndIntentHelper {
     }
 
     fun shareCsvFile(context: Context, fileUri: Uri, fileName: String) {
+        shareReportFile(
+            context = context,
+            fileUri = fileUri,
+            fileName = fileName,
+            mimeType = "text/csv"
+        )
+    }
+
+    fun shareReportFile(
+        context: Context,
+        fileUri: Uri,
+        fileName: String,
+        mimeType: String
+    ) {
         runCatching {
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/csv"
+                type = mimeType
                 putExtra(Intent.EXTRA_STREAM, fileUri)
                 putExtra(Intent.EXTRA_SUBJECT, fileName)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val chooser = Intent.createChooser(sendIntent, "Buka atau Bagikan $fileName").apply {
+            val chooser = Intent.createChooser(sendIntent, "Bagikan $fileName").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(chooser)
         }.onFailure {
-            Toast.makeText(context, "Tidak dapat membuka atau membagikan file CSV.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Tidak dapat membuka atau membagikan file.", Toast.LENGTH_SHORT).show()
         }
     }
 }

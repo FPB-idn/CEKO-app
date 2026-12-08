@@ -518,31 +518,72 @@ object CsvParser {
         delimiter: Char = ',',
         includeBom: Boolean = true
     ): String {
+        val totalTo = customers.size
         val inspected = customers.filter { it.isToCompleted }
-        val sb = StringBuilder()
+        val pendingCount = (totalTo - inspected.size).coerceAtLeast(0)
+        val sudahCount = inspected.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.SUDAH_PERIKSA }
+        val tidakKetemuCount = inspected.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.TIDAK_KETEMU }
+        val alasanLainCount = inspected.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.ALASAN_LAIN }
+        val gpsCorrectedCount = inspected.count { it.gpsCorrected }
+        val withPhotoCount = inspected.count { it.inspectionPhotoUrl.isNotBlank() }
+        val progressPct = if (totalTo > 0) String.format(Locale.US, "%.1f%%", (inspected.size * 100.0) / totalTo) else "0.0%"
+        val sep = delimiter.toString()
+
+        val sb = StringBuilder(inspected.size * 220 + 1024)
         if (includeBom) sb.append('\uFEFF')
-        sb.appendLine(INSPECTED_EXPORT_HEADERS.joinToString(delimiter.toString()) { escapeCsvCell(it, delimiter) })
+
+        val summaryRows = listOf(
+            listOf("REKAP HASIL PEMERIKSAAN TO P2TL - ULP CICURUG", ""),
+            listOf("Tanggal Ekspor", formatDateTime(System.currentTimeMillis())),
+            listOf("Total TO di Database", totalTo.toString()),
+            listOf("Total Sudah Diperiksa", inspected.size.toString()),
+            listOf("Persentase Selesai", progressPct),
+            listOf("Belum Diperiksa", pendingCount.toString()),
+            listOf("Kriteria: Sudah Periksa", sudahCount.toString()),
+            listOf("Kriteria: Tidak Ketemu", tidakKetemuCount.toString()),
+            listOf("Kriteria: Alasan Lain", alasanLainCount.toString()),
+            listOf("Koreksi Tagging GPS", gpsCorrectedCount.toString()),
+            listOf("Foto Hasil Terlampir", withPhotoCount.toString())
+        )
+        summaryRows.forEach { pair ->
+            sb.appendLine(pair.joinToString(sep) { escapeCsvCell(it, delimiter) })
+        }
+        sb.appendLine()
+
+        sb.appendLine(INSPECTED_EXPORT_HEADERS.joinToString(sep) { escapeCsvCell(it, delimiter) })
         inspected.forEachIndexed { idx, c ->
             val row = buildInspectedExportRow(idx + 1, c)
-            sb.appendLine(row.joinToString(delimiter.toString()) { escapeCsvCell(it, delimiter) })
+            sb.appendLine(row.joinToString(sep) { escapeCsvCell(it, delimiter) })
         }
         return sb.toString()
     }
 
     /**
      * Generates an Excel-compatible SpreadsheetML (.xls) XML workbook containing
-     * a summary report + detailed inspected customer rows. Opens natively in Microsoft Excel,
+     * a summary report (Total TO, Total Diperiksa, Kriteria Periksa, DLPD & Petugas)
+     * + detailed inspected customer rows. Opens natively in Microsoft Excel,
      * WPS Office, LibreOffice Calc, and Google Sheets.
      */
     fun exportInspectedCustomersToExcelXml(customers: List<Customer>): String {
+        val totalTo = customers.size
         val inspected = customers.filter { it.isToCompleted }
+        val pendingCount = (totalTo - inspected.size).coerceAtLeast(0)
         val sudahCount = inspected.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.SUDAH_PERIKSA }
         val tidakKetemuCount = inspected.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.TIDAK_KETEMU }
         val alasanLainCount = inspected.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.ALASAN_LAIN }
         val gpsCorrectedCount = inspected.count { it.gpsCorrected }
+        val withPhotoCount = inspected.count { it.inspectionPhotoUrl.isNotBlank() }
+        val progressPct = if (totalTo > 0) String.format(Locale.US, "%.1f%%", (inspected.size * 100.0) / totalTo) else "0.0%"
         val generatedAt = formatDateTime(System.currentTimeMillis())
 
-        val sb = StringBuilder(inspected.size * 512 + 2048)
+        val dlpdGroups = customers.groupBy { it.effectiveDlpdCategory.ifBlank { "Lainnya" } }
+            .entries
+            .sortedByDescending { it.value.size }
+        val inspectorGroups = inspected.groupBy { it.inspectedBy.ifBlank { "Tidak Tercatat" } }
+            .entries
+            .sortedByDescending { it.value.size }
+
+        val sb = StringBuilder(inspected.size * 512 + 4096)
         sb.appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
         sb.appendLine("""<?mso-application progid="Excel.Sheet"?>""")
         sb.appendLine(
@@ -550,6 +591,7 @@ object CsvParser {
         )
         sb.appendLine("""  <Styles>""")
         sb.appendLine("""    <Style ss:ID="Title"><Font ss:Bold="1" ss:Size="13"/></Style>""")
+        sb.appendLine("""    <Style ss:ID="Section"><Font ss:Bold="1" ss:Size="11" ss:Color="#0F766E"/></Style>""")
         sb.appendLine("""    <Style ss:ID="Header"><Font ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#0F766E" ss:Pattern="Solid"/></Style>""")
         sb.appendLine("""    <Style ss:ID="SummaryLabel"><Font ss:Bold="1"/><Interior ss:Color="#F1F5F9" ss:Pattern="Solid"/></Style>""")
         sb.appendLine("""  </Styles>""")
@@ -560,13 +602,42 @@ object CsvParser {
         sb.appendLine("""      <Row><Cell ss:StyleID="Title"><Data ss:Type="String">LAPORAN PELANGGAN SUDAH DIPERIKSA - P2TL ULP CICURUG</Data></Cell></Row>""")
         sb.appendLine("""      <Row><Cell><Data ss:Type="String">Diekspor pada: ${escapeXml(generatedAt)}</Data></Cell></Row>""")
         sb.appendLine("""      <Row/>""")
-        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Total Seluruh Data TO</Data></Cell><Cell><Data ss:Type="Number">${customers.size}</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="Section"><Data ss:Type="String">REKAP GLOBAL DATABASE TO</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Total Seluruh Data TO (Database)</Data></Cell><Cell><Data ss:Type="Number">$totalTo</Data></Cell></Row>""")
         sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Total Sudah Diperiksa</Data></Cell><Cell><Data ss:Type="Number">${inspected.size}</Data></Cell></Row>""")
-        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Belum Diperiksa</Data></Cell><Cell><Data ss:Type="Number">${(customers.size - inspected.size).coerceAtLeast(0)}</Data></Cell></Row>""")
-        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Status: Sudah Periksa</Data></Cell><Cell><Data ss:Type="Number">$sudahCount</Data></Cell></Row>""")
-        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Status: Tidak Ketemu</Data></Cell><Cell><Data ss:Type="Number">$tidakKetemuCount</Data></Cell></Row>""")
-        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Status: Alasan Lain</Data></Cell><Cell><Data ss:Type="Number">$alasanLainCount</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Persentase Selesai</Data></Cell><Cell><Data ss:Type="String">${escapeXml(progressPct)}</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Belum Diperiksa</Data></Cell><Cell><Data ss:Type="Number">$pendingCount</Data></Cell></Row>""")
+        sb.appendLine("""      <Row/>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="Section"><Data ss:Type="String">REKAP KRITERIA PERIKSA</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Kriteria: Sudah Periksa</Data></Cell><Cell><Data ss:Type="Number">$sudahCount</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Kriteria: Tidak Ketemu</Data></Cell><Cell><Data ss:Type="Number">$tidakKetemuCount</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Kriteria: Alasan Lain</Data></Cell><Cell><Data ss:Type="Number">$alasanLainCount</Data></Cell></Row>""")
         sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Koreksi Tagging GPS</Data></Cell><Cell><Data ss:Type="Number">$gpsCorrectedCount</Data></Cell></Row>""")
+        sb.appendLine("""      <Row><Cell ss:StyleID="SummaryLabel"><Data ss:Type="String">Foto Hasil Periksa Terlampir</Data></Cell><Cell><Data ss:Type="Number">$withPhotoCount</Data></Cell></Row>""")
+
+        if (dlpdGroups.isNotEmpty()) {
+            sb.appendLine("""      <Row/>""")
+            sb.appendLine("""      <Row><Cell ss:StyleID="Section"><Data ss:Type="String">REKAP PER KATEGORI DLPD</Data></Cell></Row>""")
+            sb.appendLine("""      <Row><Cell ss:StyleID="Header"><Data ss:Type="String">Kategori DLPD</Data></Cell><Cell ss:StyleID="Header"><Data ss:Type="String">Total TO</Data></Cell><Cell ss:StyleID="Header"><Data ss:Type="String">Sudah Diperiksa</Data></Cell><Cell ss:StyleID="Header"><Data ss:Type="String">Belum Diperiksa</Data></Cell></Row>""")
+            dlpdGroups.forEach { (cat, list) ->
+                val done = list.count { it.isToCompleted }
+                val rem = (list.size - done).coerceAtLeast(0)
+                sb.appendLine("""      <Row><Cell><Data ss:Type="String">${escapeXml(cat)}</Data></Cell><Cell><Data ss:Type="Number">${list.size}</Data></Cell><Cell><Data ss:Type="Number">$done</Data></Cell><Cell><Data ss:Type="Number">$rem</Data></Cell></Row>""")
+            }
+        }
+
+        if (inspectorGroups.isNotEmpty()) {
+            sb.appendLine("""      <Row/>""")
+            sb.appendLine("""      <Row><Cell ss:StyleID="Section"><Data ss:Type="String">REKAP PER PETUGAS PEMERIKSA</Data></Cell></Row>""")
+            sb.appendLine("""      <Row><Cell ss:StyleID="Header"><Data ss:Type="String">Nama Petugas</Data></Cell><Cell ss:StyleID="Header"><Data ss:Type="String">Total Diperiksa</Data></Cell><Cell ss:StyleID="Header"><Data ss:Type="String">Sudah Periksa</Data></Cell><Cell ss:StyleID="Header"><Data ss:Type="String">Tidak Ketemu</Data></Cell><Cell ss:StyleID="Header"><Data ss:Type="String">Alasan Lain</Data></Cell></Row>""")
+            inspectorGroups.forEach { (inspector, list) ->
+                val sCnt = list.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.SUDAH_PERIKSA }
+                val tkCnt = list.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.TIDAK_KETEMU }
+                val alCnt = list.count { it.resolvedInspectionStatus == com.example.model.ToInspectionStatus.ALASAN_LAIN }
+                sb.appendLine("""      <Row><Cell><Data ss:Type="String">${escapeXml(inspector)}</Data></Cell><Cell><Data ss:Type="Number">${list.size}</Data></Cell><Cell><Data ss:Type="Number">$sCnt</Data></Cell><Cell><Data ss:Type="Number">$tkCnt</Data></Cell><Cell><Data ss:Type="Number">$alCnt</Data></Cell></Row>""")
+            }
+        }
+
         sb.appendLine("""    </Table>""")
         sb.appendLine("""  </Worksheet>""")
 
