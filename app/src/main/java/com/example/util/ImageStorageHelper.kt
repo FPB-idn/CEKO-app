@@ -93,6 +93,23 @@ object ImageStorageHelper {
         }
     }
 
+    suspend fun readExifLatLng(
+        context: Context,
+        sourceUri: Uri
+    ): Pair<Double, Double>? = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.openInputStream(sourceUri)?.use { exifStream ->
+                val exif = ExifInterface(exifStream)
+                val latLng = exif.latLong
+                if (latLng != null && latLng.size == 2 && !(latLng[0] == 0.0 && latLng[1] == 0.0)) {
+                    latLng[0] to latLng[1]
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
     suspend fun encodeStampedInspectionImageToDataUri(
         context: Context,
         sourceUri: Uri,

@@ -2505,30 +2505,51 @@ fun CustomerFormDialog(
 
     val photoActions = rememberPhotoPickerActions(cameraPrefix = "lokasi") { uri ->
         scope.launch {
-            val res = ImageStorageHelper.savePickedImage(
+            val encodedRes = ImageStorageHelper.encodeImageToDataUri(
                 context = context,
                 sourceUri = uri,
-                subDir = "house_photos",
-                fileNamePrefix = "lokasi",
-                maxDimensionPx = 960
+                maxDimensionPx = 640,
+                quality = 72
             )
-            res.onSuccess { saved ->
-                housePhotoUrl = saved.internalPath
-                if (saved.exifGeotag != null && latText.isBlank() && lngText.isBlank()) {
-                    latText = String.format(Locale.US, "%.6f", saved.exifGeotag.first)
-                    lngText = String.format(Locale.US, "%.6f", saved.exifGeotag.second)
+            if (encodedRes.isSuccess) {
+                housePhotoUrl = encodedRes.getOrThrow()
+                if (latText.isBlank() && lngText.isBlank()) {
+                    ImageStorageHelper.readExifLatLng(context, uri)?.let { exif ->
+                        latText = String.format(Locale.US, "%.6f", exif.first)
+                        lngText = String.format(Locale.US, "%.6f", exif.second)
+                        Toast.makeText(
+                            context,
+                            "Latitude & Longitude otomatis terbaca dari metadata foto!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            } else {
+                val res = ImageStorageHelper.savePickedImage(
+                    context = context,
+                    sourceUri = uri,
+                    subDir = "house_photos",
+                    fileNamePrefix = "lokasi",
+                    maxDimensionPx = 960
+                )
+                res.onSuccess { saved ->
+                    housePhotoUrl = saved.internalPath
+                    if (saved.exifGeotag != null && latText.isBlank() && lngText.isBlank()) {
+                        latText = String.format(Locale.US, "%.6f", saved.exifGeotag.first)
+                        lngText = String.format(Locale.US, "%.6f", saved.exifGeotag.second)
+                        Toast.makeText(
+                            context,
+                            "Latitude & Longitude otomatis terbaca dari metadata foto!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }.onFailure { err ->
                     Toast.makeText(
                         context,
-                        "Latitude & Longitude otomatis terbaca dari metadata foto!",
+                        err.message ?: "Gagal menyimpan foto lokasi.",
                         Toast.LENGTH_SHORT
                     ).show()
                 }
-            }.onFailure { err ->
-                Toast.makeText(
-                    context,
-                    err.message ?: "Gagal menyimpan foto lokasi.",
-                    Toast.LENGTH_SHORT
-                ).show()
             }
         }
     }
@@ -3298,6 +3319,7 @@ fun resolveSyncBadgeLevel(uiState: CustomerUiState): SyncBadgeLevel {
         uiState.isSavingMutation
     if (isSyncing) return SyncBadgeLevel.SYNCING
     if (!uiState.isNetworkOnline) return SyncBadgeLevel.OFFLINE
+    if (uiState.pendingUploadCount > 0) return SyncBadgeLevel.NEEDS_SYNC
     if (uiState.syncState is SyncUiState.Error) return SyncBadgeLevel.ERROR
     if (uiState.sqlConfig.isConfigured) {
         val hasError = uiState.sqlConfig.lastStatusMessage.startsWith("Error:", ignoreCase = true)
@@ -3324,6 +3346,7 @@ fun TopBarSyncStatusIndicator(
         uiState.isInitialCustomersLoading,
         uiState.isSavingMutation,
         uiState.isNetworkOnline,
+        uiState.pendingUploadCount,
         uiState.sqlConfig,
         uiState.allCustomers.size
     ) {
@@ -3368,7 +3391,11 @@ fun TopBarSyncStatusIndicator(
             dotColor = Color(0xFFF59E0B)
             containerColor = Color(0xFFF59E0B).copy(alpha = 0.15f)
             textColor = Color(0xFFB45309)
-            labelText = "Perlu Sinkron"
+            labelText = if (uiState.pendingUploadCount > 0) {
+                "Antre (${uiState.pendingUploadCount})"
+            } else {
+                "Perlu Sinkron"
+            }
         }
         SyncBadgeLevel.ERROR -> {
             dotColor = Color(0xFFDC2626)
@@ -3380,7 +3407,11 @@ fun TopBarSyncStatusIndicator(
             dotColor = Color(0xFFDC2626)
             containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
             textColor = MaterialTheme.colorScheme.onErrorContainer
-            labelText = "Offline"
+            labelText = if (uiState.pendingUploadCount > 0) {
+                "Offline (${uiState.pendingUploadCount})"
+            } else {
+                "Offline"
+            }
         }
     }
 
@@ -3492,6 +3523,28 @@ fun SyncStatusDetailDialog(
                     label = "Cache Lokal",
                     value = "${uiState.allCustomers.size} data TO"
                 )
+                SyncMetaRow(
+                    label = "Antrean Upload Turso",
+                    value = if (uiState.pendingUploadCount > 0) {
+                        "${uiState.pendingUploadCount} data menunggu upload"
+                    } else {
+                        "Semua terunggah"
+                    }
+                )
+                if (!uiState.pendingSyncError.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Kendala upload antrean: ${uiState.pendingSyncError}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
                 if (uiState.sqlConfig.isConfigured) {
                     SyncMetaRow(
                         label = "Backend SQL",
@@ -3521,7 +3574,7 @@ fun SyncStatusDetailDialog(
                     }
                 } else {
                     Text(
-                        text = "Endpoint server SQL Online belum diatur. Buka tab SQL DB (Admin) untuk menghubungkan database SQL Online.",
+                        text = "Endpoint / Auth Token SQL Online belum aktif di perangkat ini. Buka tab SQL DB (Admin) untuk menghubungkan database Turso agar antrean otomatis terunggah.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -3532,7 +3585,9 @@ fun SyncStatusDetailDialog(
             val isSyncing = level == SyncBadgeLevel.SYNCING
             Button(
                 onClick = {
-                    if (uiState.isAdmin && uiState.sqlConfig.isConfigured) {
+                    if (uiState.pendingUploadCount > 0) {
+                        onRefreshCloudNow()
+                    } else if (uiState.isAdmin && uiState.sqlConfig.isConfigured) {
                         onSyncSqlNow()
                     } else {
                         onRefreshCloudNow()
@@ -3542,8 +3597,11 @@ fun SyncStatusDetailDialog(
                 enabled = uiState.isNetworkOnline && !isSyncing
             ) {
                 Text(
-                    if (uiState.isAdmin && uiState.sqlConfig.isConfigured) "Sinkron SQL Sekarang"
-                    else "Segarkan Status"
+                    when {
+                        uiState.pendingUploadCount > 0 -> "Upload & Sinkron (${uiState.pendingUploadCount})"
+                        uiState.isAdmin && uiState.sqlConfig.isConfigured -> "Sinkron SQL Sekarang"
+                        else -> "Segarkan & Sinkron"
+                    }
                 )
             }
         },

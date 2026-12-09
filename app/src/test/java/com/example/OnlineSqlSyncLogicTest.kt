@@ -265,4 +265,79 @@ class OnlineSqlSyncLogicTest {
             )
         )
     }
+
+    @Test
+    fun `pending sync overlay preserves unsynced inserts edits and deletes over remote pulls`() {
+        val remote = listOf(
+            Customer(id = "c1", idPelanggan = "53750001", name = "Lama Satu", address = "Alamat Lama"),
+            Customer(id = "c2", idPelanggan = "53750002", name = "Akan Dihapus"),
+            Customer(id = "c3", idPelanggan = "53750003", name = "Tidak Berubah")
+        )
+        val pendingEdit = com.example.data.local.PendingCustomerMutation(
+            customerId = "c1",
+            type = com.example.data.local.PendingMutationType.UPSERT,
+            customer = Customer(
+                id = "c1",
+                idPelanggan = "53750001",
+                name = "Baru Diperiksa Lokal",
+                inspectionStatus = "SUDAH_PERIKSA"
+            ),
+            createdAtMs = 1000L
+        )
+        val pendingDelete = com.example.data.local.PendingCustomerMutation(
+            customerId = "c2",
+            type = com.example.data.local.PendingMutationType.DELETE,
+            customer = null,
+            createdAtMs = 1100L
+        )
+        val pendingInsert = com.example.data.local.PendingCustomerMutation(
+            customerId = "to-new-1",
+            type = com.example.data.local.PendingMutationType.UPSERT,
+            customer = Customer(id = "to-new-1", idPelanggan = "53759999", name = "Pelanggan Input Baru"),
+            createdAtMs = 1200L
+        )
+
+        val merged = com.example.data.local.CustomerPendingSyncStore.applyPendingOverlay(
+            remoteCustomers = remote,
+            pending = listOf(pendingEdit, pendingDelete, pendingInsert)
+        )
+
+        assertEquals(listOf("c1", "c3", "to-new-1"), merged.map { it.id })
+        assertEquals("Baru Diperiksa Lokal", merged.first { it.id == "c1" }.name)
+        assertEquals("SUDAH_PERIKSA", merged.first { it.id == "c1" }.inspectionStatus)
+        assertEquals("Pelanggan Input Baru", merged.first { it.id == "to-new-1" }.name)
+    }
+
+    @Test
+    fun `pending sync queue deduplicates same customer across upsert and delete transitions`() {
+        val insert = com.example.data.local.PendingCustomerMutation(
+            customerId = "to-100",
+            type = com.example.data.local.PendingMutationType.UPSERT,
+            customer = Customer(id = "to-100", name = "Awal")
+        )
+        val update = com.example.data.local.PendingCustomerMutation(
+            customerId = "to-100",
+            type = com.example.data.local.PendingMutationType.UPSERT,
+            customer = Customer(id = "to-100", name = "Revisi")
+        )
+        val delete = com.example.data.local.PendingCustomerMutation(
+            customerId = "to-100",
+            type = com.example.data.local.PendingMutationType.DELETE,
+            customer = null
+        )
+
+        val afterInsert = com.example.data.local.CustomerPendingSyncStore.upsertMutationInList(emptyList(), insert)
+        val afterUpdate = com.example.data.local.CustomerPendingSyncStore.upsertMutationInList(afterInsert, update)
+        assertEquals(1, afterUpdate.size)
+        assertEquals("Revisi", afterUpdate.first().customer?.name)
+
+        val afterDelete = com.example.data.local.CustomerPendingSyncStore.upsertMutationInList(afterUpdate, delete)
+        assertEquals(1, afterDelete.size)
+        assertEquals(com.example.data.local.PendingMutationType.DELETE, afterDelete.first().type)
+
+        val afterReinsert = com.example.data.local.CustomerPendingSyncStore.upsertMutationInList(afterDelete, insert)
+        assertEquals(1, afterReinsert.size)
+        assertEquals(com.example.data.local.PendingMutationType.UPSERT, afterReinsert.first().type)
+        assertEquals("Awal", afterReinsert.first().customer?.name)
+    }
 }

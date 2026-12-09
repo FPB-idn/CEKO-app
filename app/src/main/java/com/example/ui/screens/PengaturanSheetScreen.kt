@@ -331,7 +331,6 @@ fun PengaturanSheetScreen(
                     ) {
                         FilledTonalButton(
                             onClick = onAddCustomerClick,
-                            enabled = uiState.isNetworkOnline,
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()

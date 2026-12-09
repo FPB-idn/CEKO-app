@@ -98,10 +98,11 @@ class OnlineSqlRepository {
 
     private val client = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .callTimeout(75, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     fun normalizePipelineUrl(rawUrl: String): String {
@@ -234,7 +235,9 @@ class OnlineSqlRepository {
                     coroutineScope {
                         wave.map { chunk ->
                             async(Dispatchers.IO) {
-                                val custStmts = chunk.map { buildUpsertCustomerStatement(it) }
+                                val custStmts = chunk.map {
+                                    buildUpsertCustomerStatement(it, monotonicServerTimestamp = false)
+                                }
                                 executePipeline(config, custStmts)
                                 val doneNow = uploaded.addAndGet(chunk.size)
                                 onProgress(doneNow.coerceAtMost(total), total)
@@ -319,31 +322,101 @@ class OnlineSqlRepository {
         }
 
     suspend fun upsertCustomer(config: OnlineSqlConfig, customer: Customer): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            if (!config.isConfigured) return@withContext Result.success(Unit)
-            runCatching {
-                ensureSchema(config).getOrThrow()
-                executePipeline(config, listOf(buildUpsertCustomerStatement(customer)))
-                Unit
-            }
-        }
+        upsertCustomerReturningServerMeta(config, customer).map { Unit }
 
-    suspend fun deleteCustomer(config: OnlineSqlConfig, customerId: String): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            if (!config.isConfigured) return@withContext Result.success(Unit)
-            runCatching {
-                executePipeline(
-                    config,
-                    listOf(
+    suspend fun upsertCustomerReturningServerMeta(
+        config: OnlineSqlConfig,
+        customer: Customer
+    ): Result<SqlCustomerMeta> = withContext(Dispatchers.IO) {
+        if (!config.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Konfigurasi SQL Online belum lengkap."))
+        }
+        runCatching {
+            ensureSchema(config).getOrThrow()
+            val results = executePipeline(
+                config,
+                listOf(
+                    buildUpsertCustomerStatement(customer, monotonicServerTimestamp = true),
+                    SqlStatement("SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0) FROM customers")
+                )
+            )
+            val metaRow = results.lastOrNull()?.rows?.firstOrNull()
+            SqlCustomerMeta(
+                totalCount = metaRow?.intOrZero(0) ?: 0,
+                maxUpdatedAtMs = metaRow?.longOrZero(1) ?: 0L
+            )
+        }
+    }
+
+    suspend fun upsertCustomersAndDeletesBatch(
+        config: OnlineSqlConfig,
+        upserts: List<Customer>,
+        deleteIds: List<String>
+    ): Result<SqlCustomerMeta> = withContext(Dispatchers.IO) {
+        if (!config.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Konfigurasi SQL Online belum lengkap."))
+        }
+        runCatching {
+            ensureSchema(config).getOrThrow()
+            val statements = ArrayList<SqlStatement>(deleteIds.size + upserts.size + 1)
+            for (rawId in deleteIds) {
+                val cleanId = rawId.trim()
+                if (cleanId.isNotBlank()) {
+                    statements.add(
                         SqlStatement(
                             sql = "DELETE FROM customers WHERE id = ? OR id_pelanggan = ?",
-                            args = listOf(sqlText(customerId), sqlText(customerId))
+                            args = listOf(sqlText(cleanId), sqlText(cleanId))
                         )
                     )
-                )
-                Unit
+                }
             }
+            for (c in upserts) {
+                statements.add(buildUpsertCustomerStatement(c, monotonicServerTimestamp = true))
+            }
+            statements.chunked(40).forEach { chunk ->
+                executePipeline(config, chunk)
+            }
+            val metaRes = executePipeline(
+                config,
+                listOf(SqlStatement("SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0) FROM customers"))
+            )
+            val metaRow = metaRes.firstOrNull()?.rows?.firstOrNull()
+            SqlCustomerMeta(
+                totalCount = metaRow?.intOrZero(0) ?: 0,
+                maxUpdatedAtMs = metaRow?.longOrZero(1) ?: 0L
+            )
         }
+    }
+
+    suspend fun deleteCustomer(config: OnlineSqlConfig, customerId: String): Result<Unit> =
+        deleteCustomerReturningServerMeta(config, customerId).map { Unit }
+
+    suspend fun deleteCustomerReturningServerMeta(
+        config: OnlineSqlConfig,
+        customerId: String
+    ): Result<SqlCustomerMeta> = withContext(Dispatchers.IO) {
+        if (!config.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Konfigurasi SQL Online belum lengkap."))
+        }
+        runCatching {
+            ensureSchema(config).getOrThrow()
+            val results = executePipeline(
+                config,
+                listOf(
+                    SqlStatement(
+                        sql = "DELETE FROM customers WHERE id = ? OR id_pelanggan = ?",
+                        args = listOf(sqlText(customerId), sqlText(customerId))
+                    ),
+                    SqlStatement("SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0) FROM customers")
+                )
+            )
+            val metaRow = results.lastOrNull()?.rows?.firstOrNull()
+            SqlCustomerMeta(
+                totalCount = metaRow?.intOrZero(0) ?: 0,
+                maxUpdatedAtMs = metaRow?.longOrZero(1) ?: 0L
+            )
+        }
+    }
 
     suspend fun fetchCustomerMetaFromSql(config: OnlineSqlConfig): Result<SqlCustomerMeta> =
         withContext(Dispatchers.IO) {
@@ -1391,7 +1464,15 @@ class OnlineSqlRepository {
         )
     }
 
-    private fun buildUpsertCustomerStatement(customer: Customer): SqlStatement {
+    private fun buildUpsertCustomerStatement(
+        customer: Customer,
+        monotonicServerTimestamp: Boolean = true
+    ): SqlStatement {
+        val serverTimestampExpr = if (monotonicServerTimestamp) {
+            "MAX(CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER), COALESCE((SELECT MAX(updated_at_ms) FROM customers), 0) + 1)"
+        } else {
+            "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+        }
         val sql = """
             INSERT INTO customers (
                 id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
@@ -1401,7 +1482,7 @@ class OnlineSqlRepository {
                 keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms,
                 inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
                 inspection_photo_lng, gps_corrected, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, $serverTimestampExpr)
             ON CONFLICT(id) DO UPDATE SET
                 no_urut = excluded.no_urut,
                 id_pelanggan = excluded.id_pelanggan,
@@ -1466,11 +1547,15 @@ class OnlineSqlRepository {
                 sqlInt(customer.inspectionPhotoTimestampMs),
                 sqlFloatOrNull(customer.inspectionPhotoLat),
                 sqlFloatOrNull(customer.inspectionPhotoLng),
-                sqlInt(if (customer.gpsCorrected) 1L else 0L),
-                sqlInt(System.currentTimeMillis())
+                sqlInt(if (customer.gpsCorrected) 1L else 0L)
             )
         )
     }
+
+    private fun isTransientHttpCode(code: Int): Boolean =
+        code == 408 || code == 429 || code == 502 || code == 503 || code == 504
+
+    private class NonRetryableSqlException(message: String) : IOException(message)
 
     private fun executePipeline(
         config: OnlineSqlConfig,
@@ -1515,43 +1600,78 @@ class OnlineSqlRepository {
             )
         }.toString()
 
-        val request = Request.Builder()
-            .url(pipelineUrl)
-            .header("Authorization", "Bearer $token")
-            .header("Content-Type", "application/json")
-            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val maxAttempts = 3
+        var lastError: Throwable? = null
 
-        client.newCall(request).execute().use { response ->
-            val bodyText = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IOException("SQL Online HTTP ${response.code}: ${bodyText.take(220)}")
-            }
-            val root = json.parseToJsonElement(bodyText).jsonObject
-            val resultsArr = root["results"]?.jsonArray ?: JsonArray(emptyList())
-            val out = mutableListOf<SqlQueryResult>()
-            resultsArr.forEach { item ->
-                val obj = item.jsonObject
-                val type = obj["type"]?.jsonPrimitive?.content.orEmpty()
-                if (type == "error") {
-                    val errMsg = obj["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
-                        ?: "SQL statement error"
-                    throw IllegalStateException(errMsg)
-                }
-                if (type == "ok") {
-                    val respObj = obj["response"]?.jsonObject ?: return@forEach
-                    if (respObj["type"]?.jsonPrimitive?.content == "execute") {
-                        val execResult = respObj["result"]?.jsonObject
-                        val rowsJson = execResult?.get("rows")?.jsonArray ?: JsonArray(emptyList())
-                        val parsedRows = rowsJson.map { r ->
-                            SqlRow(r.jsonArray.map { cell -> cell.jsonObject })
+        for (attempt in 1..maxAttempts) {
+            try {
+                val request = Request.Builder()
+                    .url(pipelineUrl)
+                    .header("Authorization", "Bearer $token")
+                    .header("Content-Type", "application/json")
+                    .post(payload.toRequestBody(mediaType))
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    val bodyText = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val msg = "SQL Online HTTP ${response.code}: ${bodyText.take(220)}"
+                        if (isTransientHttpCode(response.code) && attempt < maxAttempts) {
+                            throw IOException(msg)
                         }
-                        out.add(SqlQueryResult(parsedRows))
+                        throw NonRetryableSqlException(msg)
+                    }
+                    val root = json.parseToJsonElement(bodyText).jsonObject
+                    val resultsArr = root["results"]?.jsonArray ?: JsonArray(emptyList())
+                    val out = mutableListOf<SqlQueryResult>()
+                    resultsArr.forEach { item ->
+                        val obj = item.jsonObject
+                        val type = obj["type"]?.jsonPrimitive?.content.orEmpty()
+                        if (type == "error") {
+                            val errMsg = obj["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+                                ?: "SQL statement error"
+                            if (errMsg.contains("no such table", ignoreCase = true) ||
+                                errMsg.contains("no such column", ignoreCase = true)
+                            ) {
+                                schemaEnsuredForUrl = null
+                            }
+                            throw IllegalStateException(errMsg)
+                        }
+                        if (type == "ok") {
+                            val respObj = obj["response"]?.jsonObject ?: return@forEach
+                            if (respObj["type"]?.jsonPrimitive?.content == "execute") {
+                                val execResult = respObj["result"]?.jsonObject
+                                val rowsJson = execResult?.get("rows")?.jsonArray ?: JsonArray(emptyList())
+                                val parsedRows = rowsJson.map { r ->
+                                    SqlRow(r.jsonArray.map { cell -> cell.jsonObject })
+                                }
+                                out.add(SqlQueryResult(parsedRows))
+                            }
+                        }
+                    }
+                    return out
+                }
+            } catch (e: NonRetryableSqlException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                throw e
+            } catch (e: SecurityException) {
+                throw e
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt < maxAttempts) {
+                    val backoffMs = if (attempt == 1) 250L else 600L
+                    try {
+                        Thread.sleep(backoffMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw e
                     }
                 }
             }
-            return out
         }
+        throw lastError ?: IOException("Gagal terhubung ke server SQL Online.")
     }
 
     private fun sqlText(value: String): JsonObject = buildJsonObject {

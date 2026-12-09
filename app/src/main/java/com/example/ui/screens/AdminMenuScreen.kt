@@ -1279,7 +1279,6 @@ fun AdminMenuScreen(
                         )
                         Button(
                             onClick = onAddCustomer,
-                            enabled = uiState.isNetworkOnline,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -2085,7 +2084,7 @@ private fun CustomerAdminRowCard(
             ) {
                 TextButton(
                     onClick = onQuickMarkInspectedToday,
-                    enabled = isOnline && !isSaving,
+                    enabled = !isSaving,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .testTag("dashboard_row_inspect_${customer.id}")
@@ -2098,7 +2097,7 @@ private fun CustomerAdminRowCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
                         onClick = onEdit,
-                        enabled = isOnline && !isSaving,
+                        enabled = !isSaving,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("dashboard_row_edit_${customer.id}")
@@ -2109,7 +2108,7 @@ private fun CustomerAdminRowCard(
                     }
                     IconButton(
                         onClick = onDelete,
-                        enabled = isOnline && !isSaving,
+                        enabled = !isSaving,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("dashboard_row_delete_${customer.id}")
