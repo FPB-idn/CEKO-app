@@ -314,7 +314,7 @@ object LocationAndIntentHelper {
         customers: List<Customer>,
         centerLat: Double,
         centerLng: Double,
-        maxRadiusKm: Double = 1.0
+        maxRadiusKm: Double = 0.1
     ): List<Customer> {
         if (customers.isEmpty() || maxRadiusKm <= 0.0) return emptyList()
         val latDelta = maxRadiusKm / 110.5

@@ -157,20 +157,20 @@ class OnlineSqlSyncLogicTest {
     }
 
     @Test
-    fun `filterCustomersWithinRadiusKm keeps only valid coordinates inside 1 km`() {
-        val centerLat = -6.7830
-        val centerLng = 106.7830
-        val inside400m = Customer(id = "near400m", name = "Dekat 400m", latitude = -6.7866, longitude = 106.7830)
-        val inside800m = Customer(id = "near800m", name = "Dekat 800m", latitude = -6.7902, longitude = 106.7830)
-        val outside1500m = Customer(id = "far1500m", name = "Jauh 1.5km", latitude = -6.7965, longitude = 106.7830)
+    fun `filterCustomersWithinRadiusKm keeps only valid coordinates inside 100 meters`() {
+        val centerLat = -6.78300
+        val centerLng = 106.78300
+        val inside45m = Customer(id = "near45m", name = "Dekat 45m", latitude = -6.78340, longitude = 106.78300)
+        val inside85m = Customer(id = "near85m", name = "Dekat 85m", latitude = -6.78376, longitude = 106.78300)
+        val outside220m = Customer(id = "far220m", name = "Jauh 220m", latitude = -6.78500, longitude = 106.78300)
         val noCoords = Customer(id = "nocoord", name = "Tanpa Koordinat", latitude = null, longitude = null)
 
         val filtered = com.example.util.LocationAndIntentHelper.filterCustomersWithinRadiusKm(
-            customers = listOf(inside400m, inside800m, outside1500m, noCoords),
+            customers = listOf(inside45m, inside85m, outside220m, noCoords),
             centerLat = centerLat,
             centerLng = centerLng
         )
 
-        assertEquals(listOf("near400m", "near800m"), filtered.map { it.id })
+        assertEquals(listOf("near45m", "near85m"), filtered.map { it.id })
     }
 }
