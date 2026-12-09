@@ -173,4 +173,96 @@ class OnlineSqlSyncLogicTest {
 
         assertEquals(listOf("near45m", "near85m"), filtered.map { it.id })
     }
+
+    @Test
+    fun `writeCustomersToCsv preserves EPM upload and inspection dates`() {
+        val original = Customer(
+            id = "epm-1",
+            idPelanggan = "537499990001",
+            name = "Pelanggan EPM",
+            tanggalTerakhirDiperiksa = "2026-12-08",
+            tanggalUploadTo = "2026-10-15",
+            terakhirDiperiksaEpm = "2026-02-28"
+        )
+        assertEquals("2026-10-15", original.displayUploadToDate)
+        assertEquals("2026-02-28", original.displayTerakhirDiperiksaDatabase)
+        assertEquals("data diambil dari EPM", Customer.EPM_SOURCE_NOTE)
+
+        val sw = StringWriter()
+        BufferedWriter(sw).use { writer ->
+            CsvParser.writeCustomersToCsv(listOf(original), writer)
+        }
+        val csvText = sw.toString()
+        assertTrue(csvText.contains("tanggal_upload_to"))
+        assertTrue(csvText.contains("terakhir_diperiksa_epm"))
+
+        val (parsed, _) = CsvParser.parseCustomersCsv(csvText)
+        assertEquals(1, parsed.size)
+        val restored = parsed.first()
+        assertEquals("2026-10-15", restored.tanggalUploadTo)
+        assertEquals("2026-02-28", restored.terakhirDiperiksaEpm)
+    }
+
+    @Test
+    fun `github repo sanitizer accepts owner repo and full github urls`() {
+        assertEquals("", SqlDatabasePreferencesStore.sanitizeGithubRepo(""))
+        assertEquals("", SqlDatabasePreferencesStore.sanitizeGithubRepo("MY_GITHUB_REPO"))
+        assertEquals("p2tl-cicurug/topcer-app", SqlDatabasePreferencesStore.sanitizeGithubRepo("p2tl-cicurug/topcer-app"))
+        assertEquals(
+            "p2tl-cicurug/topcer-app",
+            SqlDatabasePreferencesStore.sanitizeGithubRepo("https://github.com/p2tl-cicurug/topcer-app.git")
+        )
+        assertEquals(
+            "p2tl-cicurug/topcer-app",
+            SqlDatabasePreferencesStore.sanitizeGithubRepo("https://github.com/p2tl-cicurug/topcer-app/releases/latest")
+        )
+    }
+
+    @Test
+    fun `github release parser extracts Indonesian changelog and compares versions accurately`() {
+        val sampleJson = """
+            {
+              "tag_name": "v2.2.20261208-b12",
+              "name": "TOPCER v2.2.20261208 (Build 12.1)",
+              "published_at": "2026-12-08T10:00:00Z",
+              "html_url": "https://github.com/p2tl/topcer/releases/tag/v2.2.20261208-b12",
+              "draft": false,
+              "body": "Rilis otomatis APK Android TOPCER P2TL.\n- Aplikasi: TOPCER v2.2.20261208\n- Version: 2.2.20261208 (code 4)\n- SHA-256: `deadbeef`\n\n### Catatan Perubahan (Changelog)\n- **Auto-Update GitHub**: Notifikasi otomatis beserta changelog Indonesia.\n- **Data EPM**: Menampilkan tanggal upload TO & terakhir diperiksa.",
+              "assets": [
+                {
+                  "name": "app-debug.apk",
+                  "size": 12345678,
+                  "browser_download_url": "https://github.com/p2tl/topcer/releases/download/v2.2.20261208-b12/app-debug.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val release = com.example.data.update.GitHubUpdateChecker.parseReleaseJson(sampleJson, "p2tl/topcer")!!
+        assertEquals("2.2.20261208", release.remoteVersionName)
+        assertEquals(4, release.remoteVersionCode)
+        assertEquals(12, release.remoteBuildNumber)
+        assertEquals(
+            "https://github.com/p2tl/topcer/releases/download/v2.2.20261208-b12/app-debug.apk",
+            release.apkDownloadUrl
+        )
+        assertTrue(release.changelogIndonesian.contains("Auto-Update GitHub"))
+        assertTrue(release.changelogIndonesian.contains("Data EPM"))
+        assertTrue(!release.changelogIndonesian.contains("deadbeef"))
+
+        assertTrue(
+            com.example.data.update.GitHubUpdateChecker.isRemoteReleaseNewer(
+                remote = release,
+                localVersionName = "2.1.20261202",
+                localVersionCode = 3
+            )
+        )
+        assertTrue(
+            !com.example.data.update.GitHubUpdateChecker.isRemoteReleaseNewer(
+                remote = release,
+                localVersionName = "2.2.20261208",
+                localVersionCode = 4
+            )
+        )
+    }
 }

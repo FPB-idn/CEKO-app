@@ -55,6 +55,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
@@ -184,6 +185,8 @@ fun AdminMenuScreen(
     onExportInspectedCustomers: (Uri, Boolean) -> Unit = { _, _ -> },
     onShareInspectedReport: (Boolean) -> Unit = {},
     onUpdateSqlConfig: (endpointUrl: String, authToken: String, syncNow: Boolean, onDone: () -> Unit) -> Unit,
+    onSaveGithubRepo: (String) -> Unit = {},
+    onCheckAppUpdate: () -> Unit = {},
     onShareDatabaseFile: () -> Unit,
     onRefreshSync: () -> Unit,
     onAddCustomer: () -> Unit,
@@ -257,6 +260,9 @@ fun AdminMenuScreen(
     var alsoSyncGsheetToOnlineDb by remember { mutableStateOf(false) }
     var pendingGsheetUrl by remember { mutableStateOf<String?>(null) }
     var pendingCsvUriForSql by remember { mutableStateOf<Uri?>(null) }
+
+    // GitHub Auto-Update Repo draft
+    var githubRepoDraft by remember(uiState.githubRepo) { mutableStateOf(uiState.githubRepo) }
 
     LaunchedEffect(uiState.sqlConfig.endpointUrl, uiState.sqlConfig.authToken, isEditingSqlEndpoint) {
         if (!isEditingSqlEndpoint) {
@@ -994,6 +1000,93 @@ fun AdminMenuScreen(
                             if (uiState.config.lastSyncEpochMs > 0L) {
                                 Text(
                                     text = "Terakhir diperbarui: ${LocationAndIntentHelper.formatTimestamp(uiState.config.lastSyncEpochMs)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // GitHub Auto-Update & Indonesian Changelog Configuration Card
+                item {
+                    Card(
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SystemUpdate,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "Auto-Update GitHub & Changelog",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Text(
+                                        text = "Setiap rilis APK baru di GitHub akan memicu notifikasi pembaruan & changelog Bahasa Indonesia ke seluruh petugas.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = githubRepoDraft,
+                                onValueChange = { githubRepoDraft = it },
+                                label = { Text("Repositori GitHub (owner/repo atau URL)") },
+                                placeholder = { Text("contoh: p2tl-cicurug/topcer-app") },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("admin_github_repo_input")
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { onSaveGithubRepo(githubRepoDraft) },
+                                    enabled = uiState.isNetworkOnline && !uiState.isCheckingAppUpdate,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("admin_save_github_repo_button")
+                                ) {
+                                    Text("Simpan ke Turso", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = onCheckAppUpdate,
+                                    enabled = uiState.isNetworkOnline && !uiState.isCheckingAppUpdate,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("admin_check_github_update_button")
+                                ) {
+                                    if (uiState.isCheckingAppUpdate) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Memeriksa…", maxLines = 1)
+                                    } else {
+                                        Text("Cek Update GitHub", maxLines = 1)
+                                    }
+                                }
+                            }
+
+                            if (uiState.lastAppUpdateCheckMs > 0L) {
+                                Text(
+                                    text = "Terakhir cek GitHub: ${LocationAndIntentHelper.formatTimestamp(uiState.lastAppUpdateCheckMs)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

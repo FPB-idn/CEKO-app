@@ -641,11 +641,11 @@ class GoogleSheetsRepository(
 
     companion object {
         const val CSV_TEMPLATE_HEADER =
-            "NO,IDPELANGGAN,Nama,Alamat,Tarif,Daya,Gardu,Tiang,Latitude,Longitude,Foto lokasi,kategori DLPD,Sub DLPD,Tanggal Terakhir diperiksa,Keterangan tambahan"
+            "NO,IDPELANGGAN,Nama,Alamat,Tarif,Daya,Gardu,Tiang,Latitude,Longitude,Foto lokasi,kategori DLPD,Sub DLPD,Tanggal Terakhir diperiksa,Keterangan tambahan,tanggal_upload_to,terakhir_diperiksa_epm"
 
         const val CSV_TEMPLATE_WITH_EXAMPLE =
-            "NO,IDPELANGGAN,Nama,Alamat,Tarif,Daya,Gardu,Tiang,Latitude,Longitude,Foto lokasi,kategori DLPD,Sub DLPD,Tanggal Terakhir diperiksa,Keterangan tambahan\n" +
-            "1,531234567890,Budi Santoso,Jl. Merdeka No. 12,R1,1300,GD-014,T-08,-6.208800,106.845600,,Normal,Sesuai,2026-11-29,Kondisi lokasi baik dan aman"
+            "NO,IDPELANGGAN,Nama,Alamat,Tarif,Daya,Gardu,Tiang,Latitude,Longitude,Foto lokasi,kategori DLPD,Sub DLPD,Tanggal Terakhir diperiksa,Keterangan tambahan,tanggal_upload_to,terakhir_diperiksa_epm\n" +
+            "1,531234567890,Budi Santoso,Jl. Merdeka No. 12,R1,1300,GD-014,T-08,-6.208800,106.845600,,Normal,Sesuai,2026-11-29,Kondisi lokasi baik dan aman,2026-10-15,BELUM PERIKSA"
 
         val APPS_SCRIPT_TEMPLATE = """
 function doGet(e) {

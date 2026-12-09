@@ -43,6 +43,8 @@ data class Customer(
     val kategoriDlpd: String = "",
     val subDlpd: String = "",
     val tanggalTerakhirDiperiksa: String = "",
+    val tanggalUploadTo: String = "",
+    val terakhirDiperiksaEpm: String = "",
     val latitude: Double? = null,
     val longitude: Double? = null,
     val mapsUrl: String = "",
@@ -68,6 +70,14 @@ data class Customer(
 
     val effectiveDlpdCategory: String
         get() = kategoriDlpd.ifBlank { category }.ifBlank { "Normal" }
+
+    val displayUploadToDate: String
+        get() = tanggalUploadTo.trim().ifBlank { "Belum tercatat" }
+
+    val displayTerakhirDiperiksaDatabase: String
+        get() = terakhirDiperiksaEpm.trim().ifBlank {
+            tanggalTerakhirDiperiksa.trim().ifBlank { "BELUM PERIKSA" }
+        }
 
     val formattedDaya: String
         get() {
@@ -121,6 +131,10 @@ data class Customer(
         val min = minFloat.toInt()
         val sec = (minFloat - min) * 60.0
         return String.format(Locale.US, "%d°%02d'%04.1f\"%s", deg, min, sec, dir)
+    }
+
+    companion object {
+        const val EPM_SOURCE_NOTE = "data diambil dari EPM"
     }
 }
 

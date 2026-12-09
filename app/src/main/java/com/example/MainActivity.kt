@@ -1,9 +1,13 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import coil.Coil
 import coil.ImageLoader
 import coil.disk.DiskCache
@@ -13,14 +17,44 @@ import com.example.ui.theme.PelangganMapTheme
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    private var launchIntentSeq by mutableStateOf(0)
+    private var requestedOpenTab by mutableStateOf<String?>(null)
+    private var requestedOpenUpdateDialog by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         ensureLightweightCoilLoader()
+        consumeIntentExtras(intent)
         setContent {
             PelangganMapTheme {
-                PelangganMapApp()
+                PelangganMapApp(
+                    launchIntentSeq = launchIntentSeq,
+                    requestedOpenTab = requestedOpenTab,
+                    requestedOpenUpdateDialog = requestedOpenUpdateDialog,
+                    onConsumeLaunchIntent = {
+                        requestedOpenTab = null
+                        requestedOpenUpdateDialog = false
+                    }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeIntentExtras(intent)
+    }
+
+    private fun consumeIntentExtras(incoming: Intent?) {
+        if (incoming == null) return
+        val tab = incoming.getStringExtra("open_tab")?.takeIf { it.isNotBlank() }
+        val openUpdate = incoming.getBooleanExtra("open_update_dialog", false)
+        if (tab != null || openUpdate) {
+            requestedOpenTab = tab
+            requestedOpenUpdateDialog = openUpdate
+            launchIntentSeq++
         }
     }
 

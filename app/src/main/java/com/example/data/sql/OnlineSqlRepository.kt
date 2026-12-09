@@ -135,6 +135,7 @@ class OnlineSqlRepository {
                 SqlStatement(CREATE_CHAT_MESSAGES_TABLE_SQL),
                 SqlStatement(CREATE_CHAT_SETTINGS_TABLE_SQL),
                 SqlStatement(CREATE_ADMIN_NOTIFICATIONS_TABLE_SQL),
+                SqlStatement(CREATE_APP_SETTINGS_TABLE_SQL),
                 SqlStatement("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);"),
                 SqlStatement("CREATE INDEX IF NOT EXISTS idx_customers_nama ON customers(nama);"),
                 SqlStatement("CREATE INDEX IF NOT EXISTS idx_customers_idpel ON customers(id_pelanggan);"),
@@ -160,6 +161,8 @@ class OnlineSqlRepository {
                 "ALTER TABLE customers ADD COLUMN inspection_photo_lat REAL;",
                 "ALTER TABLE customers ADD COLUMN inspection_photo_lng REAL;",
                 "ALTER TABLE customers ADD COLUMN gps_corrected INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE customers ADD COLUMN tanggal_upload_to TEXT DEFAULT '';",
+                "ALTER TABLE customers ADD COLUMN terakhir_diperiksa_epm TEXT DEFAULT '';",
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_message_id TEXT DEFAULT '';",
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_sender_name TEXT DEFAULT '';",
                 "ALTER TABLE chat_messages ADD COLUMN reply_to_sender_username TEXT DEFAULT '';",
@@ -427,7 +430,8 @@ class OnlineSqlRepository {
                        tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
                        inspection_status, inspection_reason, inspected_by, inspected_at_ms,
                        inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
-                       inspection_photo_lng, gps_corrected, updated_at_ms
+                       inspection_photo_lng, gps_corrected, updated_at_ms,
+                       tanggal_upload_to, terakhir_diperiksa_epm
                 FROM customers
                 ORDER BY id ASC
                 LIMIT ?
@@ -442,7 +446,8 @@ class OnlineSqlRepository {
                        tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
                        inspection_status, inspection_reason, inspected_by, inspected_at_ms,
                        inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
-                       inspection_photo_lng, gps_corrected, updated_at_ms
+                       inspection_photo_lng, gps_corrected, updated_at_ms,
+                       tanggal_upload_to, terakhir_diperiksa_epm
                 FROM customers
                 WHERE id > ?
                 ORDER BY id ASC
@@ -489,7 +494,8 @@ class OnlineSqlRepository {
                                tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
                                inspection_status, inspection_reason, inspected_by, inspected_at_ms,
                                inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
-                               inspection_photo_lng, gps_corrected, updated_at_ms
+                               inspection_photo_lng, gps_corrected, updated_at_ms,
+                               tanggal_upload_to, terakhir_diperiksa_epm
                         FROM customers
                         WHERE updated_at_ms > ?
                         ORDER BY updated_at_ms ASC, id ASC
@@ -525,7 +531,8 @@ class OnlineSqlRepository {
                        tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan,
                        inspection_status, inspection_reason, inspected_by, inspected_at_ms,
                        inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
-                       inspection_photo_lng, gps_corrected, updated_at_ms
+                       inspection_photo_lng, gps_corrected, updated_at_ms,
+                       tanggal_upload_to, terakhir_diperiksa_epm
                 FROM customers
                 WHERE inspection_status != ''
                    OR gps_corrected != 0
@@ -569,6 +576,8 @@ class OnlineSqlRepository {
             kategoriDlpd = dlpd,
             subDlpd = row.stringOrNull(12).orEmpty(),
             tanggalTerakhirDiperiksa = row.stringOrNull(13).orEmpty(),
+            tanggalUploadTo = row.stringOrNull(29).orEmpty(),
+            terakhirDiperiksaEpm = row.stringOrNull(30).orEmpty(),
             latitude = row.doubleOrNull(14),
             longitude = row.doubleOrNull(15),
             mapsUrl = row.stringOrNull(16).orEmpty(),
@@ -1125,6 +1134,56 @@ class OnlineSqlRepository {
         }
     }
 
+    suspend fun fetchAppSettingsFromSql(config: OnlineSqlConfig): Result<Map<String, String>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureSchema(config).getOrThrow()
+                val results = executePipeline(
+                    config,
+                    listOf(SqlStatement("SELECT key, value FROM app_settings"))
+                )
+                val rows = results.firstOrNull()?.rows ?: emptyList()
+                val map = LinkedHashMap<String, String>()
+                for (row in rows) {
+                    val k = row.stringOrNull(0).orEmpty().trim()
+                    val v = row.stringOrNull(1).orEmpty()
+                    if (k.isNotBlank()) map[k] = v
+                }
+                map
+            }
+        }
+
+    suspend fun upsertAppSettingInSql(
+        config: OnlineSqlConfig,
+        key: String,
+        value: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!config.isConfigured || key.isBlank()) return@withContext Result.success(Unit)
+        runCatching {
+            ensureSchema(config).getOrThrow()
+            executePipeline(
+                config,
+                listOf(
+                    SqlStatement(
+                        sql = """
+                            INSERT INTO app_settings (key, value, updated_at_ms)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(key) DO UPDATE SET
+                                value = excluded.value,
+                                updated_at_ms = excluded.updated_at_ms
+                        """.trimIndent(),
+                        args = listOf(
+                            sqlText(key.trim()),
+                            sqlText(value),
+                            sqlInt(System.currentTimeMillis())
+                        )
+                    )
+                )
+            )
+            Unit
+        }
+    }
+
     fun writeSqlDumpToWriter(
         writer: BufferedWriter,
         workspaceId: String,
@@ -1187,15 +1246,16 @@ class OnlineSqlRepository {
             val photoLatLit = c.inspectionPhotoLat?.toString() ?: "NULL"
             val photoLngLit = c.inspectionPhotoLng?.toString() ?: "NULL"
             writer.appendLine(
-                "INSERT INTO customers (id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang, telepon, email, kategori_dlpd, sub_dlpd, tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi, keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms, inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat, inspection_photo_lng, gps_corrected, updated_at_ms) " +
+                "INSERT INTO customers (id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang, telepon, email, kategori_dlpd, sub_dlpd, tanggal_terakhir_diperiksa, tanggal_upload_to, terakhir_diperiksa_epm, latitude, longitude, maps_url, foto_lokasi, keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms, inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat, inspection_photo_lng, gps_corrected, updated_at_ms) " +
                     "VALUES (${sqlLit(c.id)}, ${sqlLit(c.no)}, ${sqlLit(c.idPelanggan)}, ${sqlLit(c.name)}, " +
                     "${sqlLit(c.address)}, ${sqlLit(c.tarif)}, ${sqlLit(c.daya)}, ${sqlLit(c.gardu)}, ${sqlLit(c.tiang)}, " +
                     "${sqlLit(c.phone)}, ${sqlLit(c.email)}, " +
                     "${sqlLit(c.effectiveDlpdCategory)}, ${sqlLit(c.subDlpd)}, ${sqlLit(c.tanggalTerakhirDiperiksa)}, " +
+                    "${sqlLit(c.tanggalUploadTo)}, ${sqlLit(c.terakhirDiperiksaEpm)}, " +
                     "$latLit, $lngLit, ${sqlLit(c.mapsUrl)}, ${sqlLit(c.housePhotoUrl)}, ${sqlLit(c.notes)}, " +
                     "${sqlLit(c.inspectionStatus)}, ${sqlLit(c.inspectionReason)}, ${sqlLit(c.inspectedBy)}, ${c.inspectedAtMs}, " +
                     "${sqlLit(c.inspectionPhotoUrl)}, ${c.inspectionPhotoTimestampMs}, $photoLatLit, $photoLngLit, ${if (c.gpsCorrected) 1 else 0}, $nowMs) " +
-                    "ON CONFLICT(id) DO UPDATE SET no_urut=excluded.no_urut, id_pelanggan=excluded.id_pelanggan, nama=excluded.nama, alamat=excluded.alamat, tarif=excluded.tarif, daya=excluded.daya, gardu=excluded.gardu, tiang=excluded.tiang, kategori_dlpd=excluded.kategori_dlpd, sub_dlpd=excluded.sub_dlpd, tanggal_terakhir_diperiksa=excluded.tanggal_terakhir_diperiksa, latitude=excluded.latitude, longitude=excluded.longitude, maps_url=excluded.maps_url, foto_lokasi=excluded.foto_lokasi, keterangan=excluded.keterangan, inspection_status=excluded.inspection_status, inspection_reason=excluded.inspection_reason, inspected_by=excluded.inspected_by, inspected_at_ms=excluded.inspected_at_ms, inspection_photo_url=excluded.inspection_photo_url, inspection_photo_timestamp_ms=excluded.inspection_photo_timestamp_ms, inspection_photo_lat=excluded.inspection_photo_lat, inspection_photo_lng=excluded.inspection_photo_lng, gps_corrected=excluded.gps_corrected, updated_at_ms=excluded.updated_at_ms;"
+                    "ON CONFLICT(id) DO UPDATE SET no_urut=excluded.no_urut, id_pelanggan=excluded.id_pelanggan, nama=excluded.nama, alamat=excluded.alamat, tarif=excluded.tarif, daya=excluded.daya, gardu=excluded.gardu, tiang=excluded.tiang, kategori_dlpd=excluded.kategori_dlpd, sub_dlpd=excluded.sub_dlpd, tanggal_terakhir_diperiksa=excluded.tanggal_terakhir_diperiksa, tanggal_upload_to=excluded.tanggal_upload_to, terakhir_diperiksa_epm=excluded.terakhir_diperiksa_epm, latitude=excluded.latitude, longitude=excluded.longitude, maps_url=excluded.maps_url, foto_lokasi=excluded.foto_lokasi, keterangan=excluded.keterangan, inspection_status=excluded.inspection_status, inspection_reason=excluded.inspection_reason, inspected_by=excluded.inspected_by, inspected_at_ms=excluded.inspected_at_ms, inspection_photo_url=excluded.inspection_photo_url, inspection_photo_timestamp_ms=excluded.inspection_photo_timestamp_ms, inspection_photo_lat=excluded.inspection_photo_lat, inspection_photo_lng=excluded.inspection_photo_lng, gps_corrected=excluded.gps_corrected, updated_at_ms=excluded.updated_at_ms;"
             )
             if ((idx + 1) % 5000 == 0) {
                 writer.appendLine("COMMIT;")
@@ -1336,11 +1396,12 @@ class OnlineSqlRepository {
             INSERT INTO customers (
                 id, no_urut, id_pelanggan, nama, alamat, tarif, daya, gardu, tiang,
                 telepon, email, kategori_dlpd, sub_dlpd,
-                tanggal_terakhir_diperiksa, latitude, longitude, maps_url, foto_lokasi,
+                tanggal_terakhir_diperiksa, tanggal_upload_to, terakhir_diperiksa_epm,
+                latitude, longitude, maps_url, foto_lokasi,
                 keterangan, inspection_status, inspection_reason, inspected_by, inspected_at_ms,
                 inspection_photo_url, inspection_photo_timestamp_ms, inspection_photo_lat,
                 inspection_photo_lng, gps_corrected, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 no_urut = excluded.no_urut,
                 id_pelanggan = excluded.id_pelanggan,
@@ -1355,6 +1416,8 @@ class OnlineSqlRepository {
                 kategori_dlpd = excluded.kategori_dlpd,
                 sub_dlpd = excluded.sub_dlpd,
                 tanggal_terakhir_diperiksa = excluded.tanggal_terakhir_diperiksa,
+                tanggal_upload_to = CASE WHEN excluded.tanggal_upload_to != '' THEN excluded.tanggal_upload_to ELSE customers.tanggal_upload_to END,
+                terakhir_diperiksa_epm = CASE WHEN excluded.terakhir_diperiksa_epm != '' THEN excluded.terakhir_diperiksa_epm ELSE customers.terakhir_diperiksa_epm END,
                 latitude = excluded.latitude,
                 longitude = excluded.longitude,
                 maps_url = excluded.maps_url,
@@ -1388,6 +1451,8 @@ class OnlineSqlRepository {
                 sqlText(customer.effectiveDlpdCategory),
                 sqlText(customer.subDlpd),
                 sqlText(customer.tanggalTerakhirDiperiksa),
+                sqlText(customer.tanggalUploadTo),
+                sqlText(customer.terakhirDiperiksaEpm),
                 sqlFloatOrNull(customer.latitude),
                 sqlFloatOrNull(customer.longitude),
                 sqlText(customer.mapsUrl),
@@ -1585,6 +1650,8 @@ class OnlineSqlRepository {
                 kategori_dlpd TEXT DEFAULT 'Normal',
                 sub_dlpd TEXT DEFAULT '',
                 tanggal_terakhir_diperiksa TEXT DEFAULT '',
+                tanggal_upload_to TEXT DEFAULT '',
+                terakhir_diperiksa_epm TEXT DEFAULT '',
                 latitude REAL,
                 longitude REAL,
                 maps_url TEXT DEFAULT '',
@@ -1654,13 +1721,22 @@ class OnlineSqlRepository {
             );
         """.trimIndent()
 
+        val CREATE_APP_SETTINGS_TABLE_SQL = """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT DEFAULT '',
+                updated_at_ms INTEGER NOT NULL
+            );
+        """.trimIndent()
+
         val FULL_SCHEMA_PREVIEW: String = listOf(
             CREATE_ADMINS_TABLE_SQL,
             CREATE_USERS_TABLE_SQL,
             CREATE_CUSTOMERS_TABLE_SQL,
             CREATE_CHAT_MESSAGES_TABLE_SQL,
             CREATE_CHAT_SETTINGS_TABLE_SQL,
-            CREATE_ADMIN_NOTIFICATIONS_TABLE_SQL
+            CREATE_ADMIN_NOTIFICATIONS_TABLE_SQL,
+            CREATE_APP_SETTINGS_TABLE_SQL
         ).joinToString("\n\n")
     }
 }

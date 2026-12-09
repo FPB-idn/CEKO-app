@@ -6,6 +6,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -88,6 +91,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -96,6 +102,8 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.BuildConfig
+import com.example.data.update.GitHubReleaseInfo
 import com.example.model.Customer
 import com.example.ui.components.CustomerDetailBottomSheet
 import com.example.ui.components.CustomerFormDialog
@@ -127,10 +135,25 @@ private data class NavItem(
 
 @Composable
 fun PelangganMapApp(
-    viewModel: CustomerViewModel = viewModel()
+    viewModel: CustomerViewModel = viewModel(),
+    launchIntentSeq: Int = 0,
+    requestedOpenTab: String? = null,
+    requestedOpenUpdateDialog: Boolean = false,
+    onConsumeLaunchIntent: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val loggedInUser = uiState.currentUser
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onAppForegrounded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     if (loggedInUser == null) {
         LoginScreen(
@@ -155,6 +178,10 @@ fun PelangganMapApp(
         AuthenticatedPelangganShell(
             viewModel = viewModel,
             uiState = uiState,
+            launchIntentSeq = launchIntentSeq,
+            requestedOpenTab = requestedOpenTab,
+            requestedOpenUpdateDialog = requestedOpenUpdateDialog,
+            onConsumeLaunchIntent = onConsumeLaunchIntent,
             onLogout = viewModel::logout
         )
     }
@@ -165,6 +192,10 @@ fun PelangganMapApp(
 private fun AuthenticatedPelangganShell(
     viewModel: CustomerViewModel,
     uiState: CustomerUiState,
+    launchIntentSeq: Int,
+    requestedOpenTab: String?,
+    requestedOpenUpdateDialog: Boolean,
+    onConsumeLaunchIntent: () -> Unit,
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
@@ -294,6 +325,18 @@ private fun AuthenticatedPelangganShell(
         }
     }
 
+    LaunchedEffect(launchIntentSeq, requestedOpenTab, requestedOpenUpdateDialog) {
+        if (launchIntentSeq > 0 || requestedOpenTab != null || requestedOpenUpdateDialog) {
+            if (requestedOpenTab == "chat") {
+                navigateTopLevel(AppRoute.Chat)
+            }
+            if (requestedOpenUpdateDialog) {
+                viewModel.openAppUpdateDialog()
+            }
+            onConsumeLaunchIntent()
+        }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 600.dp
         val currentBarTitle = when {
@@ -334,11 +377,41 @@ private fun AuthenticatedPelangganShell(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "TOPCER v2.1 • Build 2026.12.02",
+                                    text = "TOPCER v${BuildConfig.VERSION_NAME} • Kode ${BuildConfig.VERSION_CODE}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1
                                 )
+                            }
+                            if (uiState.availableAppUpdate != null) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                                    modifier = Modifier
+                                        .clickable { viewModel.openAppUpdateDialog() }
+                                        .testTag("topbar_update_badge")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SystemUpdate,
+                                            contentDescription = "Pembaruan tersedia",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Update",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                             TopBarSyncStatusIndicator(
@@ -563,6 +636,8 @@ private fun AuthenticatedPelangganShell(
                                 onUpdateSqlConfig = { url, token, syncNow, onDone ->
                                     viewModel.updateSqlConfigAndSync(url, token, syncNow, onDone)
                                 },
+                                onSaveGithubRepo = { repo -> viewModel.updateGithubRepoConfig(repo) },
+                                onCheckAppUpdate = { viewModel.checkForGitHubAppUpdate(manual = true) },
                                 onShareDatabaseFile = viewModel::shareCustomerDatabaseFile,
                                 onRefreshSync = viewModel::refreshSync,
                                 onAddCustomer = {
@@ -809,7 +884,7 @@ private fun AuthenticatedPelangganShell(
                             }
                             Surface(
                                 shape = MaterialTheme.shapes.small,
-                                color = if (event.eventType == "TO_INSPECTED") {
+                                color = if (event.eventType == "TO_INSPECTED" || event.eventType == "APP_UPDATE") {
                                     MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
                                 } else {
                                     MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
@@ -818,12 +893,17 @@ private fun AuthenticatedPelangganShell(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .then(
-                                        if (linkedCustomer != null) {
-                                            Modifier.clickable {
+                                        when {
+                                            event.eventType == "APP_UPDATE" -> Modifier.clickable {
+                                                showNotificationsDialog = false
+                                                viewModel.openAppUpdateDialog()
+                                            }
+                                            linkedCustomer != null -> Modifier.clickable {
                                                 showNotificationsDialog = false
                                                 detailCustomer = linkedCustomer
                                             }
-                                        } else Modifier
+                                            else -> Modifier
+                                        }
                                     )
                             ) {
                                 Column(modifier = Modifier.padding(10.dp)) {
@@ -937,6 +1017,108 @@ private fun AuthenticatedPelangganShell(
             }
         )
     }
+
+    val pendingUpdate = uiState.availableAppUpdate
+    if (uiState.showAppUpdateDialog && pendingUpdate != null) {
+        AppUpdateDialog(
+            release = pendingUpdate,
+            onDownloadApk = {
+                val url = pendingUpdate.apkDownloadUrl.ifBlank { pendingUpdate.htmlUrl }
+                if (url.isNotBlank()) {
+                    LocationAndIntentHelper.openUrlInBrowser(context, url)
+                }
+            },
+            onOpenReleasePage = {
+                if (pendingUpdate.htmlUrl.isNotBlank()) {
+                    LocationAndIntentHelper.openUrlInBrowser(context, pendingUpdate.htmlUrl)
+                }
+            },
+            onDismiss = viewModel::dismissAppUpdateDialog
+        )
+    }
+}
+
+@Composable
+private fun AppUpdateDialog(
+    release: GitHubReleaseInfo,
+    onDownloadApk: () -> Unit,
+    onOpenReleasePage: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.SystemUpdate,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = {
+            Text("Pembaruan Tersedia (${release.displayVersionLabel})")
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Versi terpasang: v${BuildConfig.VERSION_NAME} (Kode ${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Catatan Perubahan (Bahasa Indonesia):",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = release.changelogIndonesian,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+                if (release.htmlUrl.isNotBlank()) {
+                    TextButton(
+                        onClick = onOpenReleasePage,
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("Lihat Halaman Rilis GitHub")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDownloadApk,
+                modifier = Modifier.testTag("app_update_download_button")
+            ) {
+                Text("Unduh & Pasang APK")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("app_update_later_button")
+            ) {
+                Text("Nanti")
+            }
+        }
+    )
 }
 
 @Composable

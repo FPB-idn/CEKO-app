@@ -127,7 +127,7 @@ class GoogleSheetParserTest {
         assertTrue(!exported.contains("NOMORKWH"))
         val (roundTrip, roundTripDiag) = CsvParser.parseCustomersCsv(exported)
         assertEquals(1, roundTrip.size)
-        assertEquals(15, roundTripDiag.detectedHeaders.size)
+        assertEquals(17, roundTripDiag.detectedHeaders.size)
         assertEquals(c.idPelanggan, roundTrip[0].idPelanggan)
         assertEquals(c.kategoriDlpd, roundTrip[0].kategoriDlpd)
         assertEquals(c.subDlpd, roundTrip[0].subDlpd)

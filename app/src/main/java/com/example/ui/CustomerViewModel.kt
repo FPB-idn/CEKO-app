@@ -5,9 +5,11 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.gsheet.CsvParser
 import com.example.data.gsheet.GoogleSheetsRepository
 import com.example.data.local.AccountDatabaseFileStore
+import com.example.data.local.AppUpdateLocalPrefs
 import com.example.data.local.AuthPreferencesStore
 import com.example.data.local.ChatCommunityStore
 import com.example.data.local.CustomerDatabaseFileStore
@@ -16,6 +18,8 @@ import com.example.data.local.SheetPreferencesStore
 import com.example.data.local.SqlDatabasePreferencesStore
 import com.example.data.sql.OnlineSqlRepository
 import com.example.data.sql.SqlUserRecord
+import com.example.data.update.GitHubReleaseInfo
+import com.example.data.update.GitHubUpdateChecker
 import com.example.model.AuthSession
 import com.example.model.ChatCommunityState
 import com.example.model.ChatMessage
@@ -110,6 +114,11 @@ data class CustomerUiState(
     val gsheetToSqlStatus: String = "",
     val mappedCustomersCount: Int = 0,
     val completedCustomersCount: Int = 0,
+    val githubRepo: String = "",
+    val availableAppUpdate: GitHubReleaseInfo? = null,
+    val showAppUpdateDialog: Boolean = false,
+    val isCheckingAppUpdate: Boolean = false,
+    val lastAppUpdateCheckMs: Long = 0L,
     val snackbarMessage: String? = null
 ) {
     val mappedCount: Int get() = mappedCustomersCount
@@ -168,6 +177,9 @@ private data class TransientUiState(
     val datasetLoadFraction: Float? = null,
     val isConvertingGsheetToSql: Boolean = false,
     val gsheetToSqlStatus: String = "",
+    val availableAppUpdate: GitHubReleaseInfo? = null,
+    val showAppUpdateDialog: Boolean = false,
+    val isCheckingAppUpdate: Boolean = false,
     val snackbarMessage: String? = null
 )
 
@@ -182,7 +194,8 @@ private data class CombinedAuxInputs(
     val filters: FilterCriteria,
     val transient: TransientUiState,
     val isNetworkOnline: Boolean,
-    val sqlConfig: OnlineSqlConfig
+    val sqlConfig: OnlineSqlConfig,
+    val updatePrefs: AppUpdateLocalPrefs
 )
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
@@ -193,6 +206,7 @@ class CustomerViewModel(
     private val networkMonitor = NetworkMonitor(application.applicationContext)
     private val sqlRepo = OnlineSqlRepository()
     private val gsheetRepo = GoogleSheetsRepository(application.applicationContext)
+    private val updateChecker = GitHubUpdateChecker()
     private val sqlPrefsStore = SqlDatabasePreferencesStore(application.applicationContext)
     private val authStore = AuthPreferencesStore(application.applicationContext)
     private val accountDbStore = AccountDatabaseFileStore(application.applicationContext)
@@ -236,6 +250,8 @@ class CustomerViewModel(
     private var cachedDefaultSortOutput: List<Customer> = emptyList()
     @Volatile
     private var lastPresenceTickUiMs: Long = 0L
+    @Volatile
+    private var lastForegroundSyncMs: Long = 0L
 
     private val rawCustomerSummaryFlow: Flow<RawCustomerSummary> = rawCustomersState
         .map { customers ->
@@ -306,6 +322,8 @@ class CustomerViewModel(
                     c.effectiveDlpdCategory.contains(query, ignoreCase = true) ||
                     c.subDlpd.contains(query, ignoreCase = true) ||
                     c.tanggalTerakhirDiperiksa.contains(query, ignoreCase = true) ||
+                    c.tanggalUploadTo.contains(query, ignoreCase = true) ||
+                    c.terakhirDiperiksaEpm.contains(query, ignoreCase = true) ||
                     c.inspectionReason.contains(query, ignoreCase = true) ||
                     c.phone.contains(query, ignoreCase = true) ||
                     c.notes.contains(query, ignoreCase = true)
@@ -381,13 +399,15 @@ class CustomerViewModel(
         filterCriteria,
         transientState,
         networkMonitor.isOnline,
-        sqlPrefsStore.sqlConfigFlow
-    ) { filters, transient, online, sqlCfg ->
+        sqlPrefsStore.sqlConfigFlow,
+        sqlPrefsStore.appUpdatePrefsFlow
+    ) { filters, transient, online, sqlCfg, updatePrefs ->
         CombinedAuxInputs(
             filters = filters,
             transient = transient,
             isNetworkOnline = online,
-            sqlConfig = sqlCfg
+            sqlConfig = sqlCfg,
+            updatePrefs = updatePrefs
         )
     }
 
@@ -399,6 +419,7 @@ class CustomerViewModel(
         val filters = aux.filters
         val transient = aux.transient
         val sqlCfg = aux.sqlConfig
+        val updatePrefs = aux.updatePrefs
         val users = bundle.users
         val activeUser = transient.loggedInUserId?.let { uid ->
             users.find { it.id == uid && it.isActive }
@@ -461,6 +482,11 @@ class CustomerViewModel(
             gsheetToSqlStatus = transient.gsheetToSqlStatus,
             mappedCustomersCount = processed.mappedCount,
             completedCustomersCount = processed.completedCount,
+            githubRepo = updatePrefs.githubRepo,
+            availableAppUpdate = transient.availableAppUpdate,
+            showAppUpdateDialog = transient.showAppUpdateDialog,
+            isCheckingAppUpdate = transient.isCheckingAppUpdate,
+            lastAppUpdateCheckMs = updatePrefs.lastCheckEpochMs,
             snackbarMessage = transient.snackbarMessage
         )
     }.stateIn(
@@ -599,6 +625,11 @@ class CustomerViewModel(
                     preLoginSyncJob = viewModelScope.launch {
                         syncFullDatabasePreLogin(sqlCfg)
                     }
+                } else if (online) {
+                    viewModelScope.launch {
+                        syncAppSettingsFromSql(sqlCfg)
+                        checkForGitHubAppUpdate(manual = false)
+                    }
                 }
             }
         }
@@ -623,6 +654,8 @@ class CustomerViewModel(
         }
         chatRes.onSuccess { remoteMsgs -> chatStore.saveMessages(remoteMsgs) }
         cfgRes.onSuccess { remoteChatCfg -> chatStore.saveChatConfig(remoteChatCfg) }
+        syncAppSettingsFromSql(sqlCfg)
+        viewModelScope.launch { checkForGitHubAppUpdate(manual = false) }
 
         syncCustomersSmartFromSql(
             initialCfg = sqlCfg,
@@ -904,15 +937,17 @@ class CustomerViewModel(
             val wsId = CustomerUiState.DEFAULT_WORKSPACE_ID
 
             if (sqlCfg.isConfigured && networkMonitor.checkConnectivityNow()) {
-                // 1. Load Chat Messages, Chat Settings, and Admin Notifs in parallel
+                // 1. Load Chat Messages, Chat Settings, App Settings, and Admin Notifs in parallel
                 val (chatRes, cfgRes, _) = coroutineScope {
                     val chatDef = async { sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId) }
                     val cfgDef = async { sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId) }
+                    val settingsDef = async { syncAppSettingsFromSql(sqlCfg) }
                     val adminDef = async {
                         if (user.role == UserRole.ADMIN) {
                             syncAdminInspectionNotifications(sqlCfg, isInitialLoad = observedAdminNotifIds.isEmpty())
                         }
                     }
+                    settingsDef.await()
                     Triple(chatDef.await(), cfgDef.await(), adminDef.await())
                 }
 
@@ -925,7 +960,11 @@ class CustomerViewModel(
                     chatStore.saveChatConfig(remoteChatCfg)
                 }
 
-                // 2. Smart cursor-based customer sync (full keyset pull on first install / mismatch, instant delta afterwards)
+                viewModelScope.launch {
+                    checkForGitHubAppUpdate(manual = false)
+                }
+
+                // 2. Smart cursor-based customer sync (full keyset pull on first install / schema upgrade / mismatch, instant delta afterwards)
                 syncCustomersSmartFromSql(
                     initialCfg = sqlCfg,
                     showProgressUi = true,
@@ -1765,6 +1804,8 @@ class CustomerViewModel(
                 val uDef = async { sqlRepo.fetchUsersFromSql(sqlCfg) }
                 val cDef = async { sqlRepo.fetchChatMessagesFromSql(sqlCfg, wsId) }
                 val sDef = async { sqlRepo.fetchChatSettingsFromSql(sqlCfg, wsId) }
+                val appSetDef = async { syncAppSettingsFromSql(sqlCfg) }
+                appSetDef.await()
                 QuadResult(pDef.await(), uDef.await(), cDef.await(), sDef.await())
             }
             usersRes.onSuccess { remoteUsers ->
@@ -1774,6 +1815,10 @@ class CustomerViewModel(
                 processSyncedChatMessages(msgs, currentUser = currentUser, isInitialLoad = false)
             }
             cfgRes.onSuccess { cfg -> chatStore.saveChatConfig(cfg) }
+
+            viewModelScope.launch {
+                checkForGitHubAppUpdate(manual = false)
+            }
 
             syncCustomersSmartFromSql(
                 initialCfg = sqlCfg,
@@ -3233,13 +3278,19 @@ class CustomerViewModel(
                     }
                     val remoteMeta = bundle.customerMeta
                     val localCount = rawCustomersState.value.size
-                    val knownCursor = maxOf(lastCustomerDeltaSyncMs, resolvedCfg.lastCustomerCursorMs)
+                    val knownCursor = if (resolvedCfg.syncedSchemaVersion < SqlDatabasePreferencesStore.CURRENT_CUSTOMER_SCHEMA_VERSION) {
+                        lastCustomerDeltaSyncMs = 0L
+                        0L
+                    } else {
+                        maxOf(lastCustomerDeltaSyncMs, resolvedCfg.lastCustomerCursorMs)
+                    }
                     if (hasSyncedSqlOnStartup && remoteMeta.totalCount > 0 && !customerSyncMutex.isLocked) {
                         val needsCountSync = remoteMeta.totalCount != localCount
+                        val needsFullOrSchemaSync = knownCursor == 0L
                         val needsDeltaSync = !needsCountSync &&
                             knownCursor > 0L &&
                             remoteMeta.maxUpdatedAtMs > knownCursor
-                        if (needsCountSync || needsDeltaSync) {
+                        if (needsCountSync || needsFullOrSchemaSync || needsDeltaSync) {
                             syncCustomersSmartFromSql(
                                 initialCfg = resolvedCfg,
                                 showProgressUi = false,
@@ -3247,8 +3298,198 @@ class CustomerViewModel(
                             )
                         }
                     }
+                    checkForGitHubAppUpdate(manual = false)
                 }
             }
+        }
+    }
+
+    // --- GitHub Auto-Update, Changelog (Bahasa Indonesia) & App Resume Sync ---
+
+    fun onAppForegrounded() {
+        val now = System.currentTimeMillis()
+        if (now - lastForegroundSyncMs < 12_000L) return
+        lastForegroundSyncMs = now
+        if (!networkMonitor.checkConnectivityNow()) return
+
+        viewModelScope.launch {
+            val sqlCfg = ensureSqlConfigReady(sqlPrefsStore.sqlConfigFlow.first())
+            if (sqlCfg.isConfigured) {
+                syncAppSettingsFromSql(sqlCfg)
+                if (uiState.value.currentUser != null && !customerSyncMutex.isLocked) {
+                    syncCustomersSmartFromSql(
+                        initialCfg = sqlCfg,
+                        showProgressUi = false,
+                        notifyNewTo = true
+                    ).onSuccess { msg ->
+                        hasSyncedSqlOnStartup = true
+                        if (uiState.value.syncState !is SyncUiState.Loading) {
+                            transientState.update { it.copy(syncState = SyncUiState.Success(msg)) }
+                        }
+                    }
+                }
+            }
+            checkForGitHubAppUpdate(manual = false)
+        }
+    }
+
+    private suspend fun syncAppSettingsFromSql(sqlCfg: OnlineSqlConfig) {
+        if (!sqlCfg.isConfigured) return
+        val (_, res) = executeWithSqlAuthFallback(sqlCfg) { cfg ->
+            sqlRepo.fetchAppSettingsFromSql(cfg)
+        }
+        res.onSuccess { settings ->
+            val remoteRepo = SqlDatabasePreferencesStore.sanitizeGithubRepo(settings[APP_SETTING_GITHUB_REPO])
+            if (remoteRepo.isNotBlank()) {
+                sqlPrefsStore.saveGithubRepo(remoteRepo)
+            }
+        }
+    }
+
+    fun updateGithubRepoConfig(rawRepo: String, onDone: () -> Unit = {}) {
+        if (!requireAdmin()) return
+        val sanitized = SqlDatabasePreferencesStore.sanitizeGithubRepo(rawRepo)
+        if (sanitized.isBlank() && rawRepo.isNotBlank()) {
+            showSnackbar("Format repo GitHub tidak valid. Gunakan owner/repo atau URL GitHub.")
+            return
+        }
+        viewModelScope.launch {
+            sqlPrefsStore.saveGithubRepo(sanitized)
+            if (networkMonitor.checkConnectivityNow()) {
+                val sqlCfg = ensureSqlConfigReady(sqlPrefsStore.sqlConfigFlow.first())
+                if (sqlCfg.isConfigured) {
+                    executeWithSqlAuthFallback(sqlCfg) { cfg ->
+                        sqlRepo.upsertAppSettingInSql(cfg, APP_SETTING_GITHUB_REPO, sanitized)
+                    }
+                }
+            }
+            if (sanitized.isNotBlank()) {
+                showSnackbar("Repositori GitHub update ($sanitized) disimpan ke Turso & memeriksa rilis terbaru…")
+                checkForGitHubAppUpdate(manual = true)
+            } else {
+                transientState.update { it.copy(availableAppUpdate = null, showAppUpdateDialog = false) }
+                showSnackbar("Pengaturan repositori GitHub dihapus.")
+            }
+            onDone()
+        }
+    }
+
+    fun openAppUpdateDialog() {
+        val currentUpdate = transientState.value.availableAppUpdate
+        if (currentUpdate != null) {
+            transientState.update { it.copy(showAppUpdateDialog = true) }
+        } else {
+            checkForGitHubAppUpdate(manual = true)
+        }
+    }
+
+    fun dismissAppUpdateDialog() {
+        val tag = transientState.value.availableAppUpdate?.tagName.orEmpty()
+        transientState.update { it.copy(showAppUpdateDialog = false) }
+        if (tag.isNotBlank()) {
+            viewModelScope.launch {
+                sqlPrefsStore.dismissReleaseTag(tag)
+            }
+        }
+    }
+
+    fun checkForGitHubAppUpdate(manual: Boolean = false) {
+        if (transientState.value.isCheckingAppUpdate) return
+        if (!networkMonitor.checkConnectivityNow()) {
+            if (manual) showSnackbar("Membutuhkan koneksi internet untuk memeriksa pembaruan GitHub.")
+            return
+        }
+        viewModelScope.launch {
+            val prefs = sqlPrefsStore.appUpdatePrefsFlow.first()
+            val nowMs = System.currentTimeMillis()
+            if (!manual && prefs.lastCheckEpochMs > 0L && (nowMs - prefs.lastCheckEpochMs) < UPDATE_CHECK_INTERVAL_MS) {
+                return@launch
+            }
+
+            var repoSlug = prefs.githubRepo
+            if (repoSlug.isBlank()) {
+                val sqlCfg = ensureSqlConfigReady(sqlPrefsStore.sqlConfigFlow.first())
+                if (sqlCfg.isConfigured) {
+                    syncAppSettingsFromSql(sqlCfg)
+                    repoSlug = sqlPrefsStore.appUpdatePrefsFlow.first().githubRepo
+                }
+            }
+            if (repoSlug.isBlank()) {
+                if (manual) {
+                    showSnackbar("Atur repositori GitHub (contoh: nama/repo) terlebih dahulu di Menu Admin → Database SQL.")
+                }
+                return@launch
+            }
+
+            transientState.update { it.copy(isCheckingAppUpdate = true) }
+            val result = updateChecker.fetchLatestRelease(repoSlug)
+            sqlPrefsStore.recordUpdateCheckedNow()
+
+            result.fold(
+                onSuccess = { release ->
+                    val isNewer = release != null && GitHubUpdateChecker.isRemoteReleaseNewer(
+                        remote = release,
+                        localVersionName = BuildConfig.VERSION_NAME,
+                        localVersionCode = BuildConfig.VERSION_CODE
+                    )
+                    if (isNewer && release != null) {
+                        val latestPrefs = sqlPrefsStore.appUpdatePrefsFlow.first()
+                        val shouldNotify = latestPrefs.lastNotifiedReleaseTag != release.tagName
+                        if (shouldNotify) {
+                            sqlPrefsStore.markReleaseNotified(release.tagName)
+                            val updateEvent = ToNotificationEvent(
+                                id = "upd-${release.tagName}",
+                                title = "Pembaruan Aplikasi TOPCER ${release.displayVersionLabel}",
+                                message = release.changelogIndonesian,
+                                addedCount = 1,
+                                timestampMs = System.currentTimeMillis(),
+                                isRead = false,
+                                eventType = "APP_UPDATE",
+                                statusLabel = release.displayVersionLabel
+                            )
+                            chatStore.appendNotification(updateEvent)
+                            ToNotificationHelper.showAppUpdateNotification(
+                                context = getApplication(),
+                                versionLabel = release.displayVersionLabel,
+                                changelogIndonesian = release.changelogIndonesian
+                            )
+                        }
+                        val autoShowDialog = manual || latestPrefs.dismissedReleaseTag != release.tagName
+                        transientState.update {
+                            it.copy(
+                                isCheckingAppUpdate = false,
+                                availableAppUpdate = release,
+                                showAppUpdateDialog = if (autoShowDialog) true else it.showAppUpdateDialog
+                            )
+                        }
+                    } else {
+                        transientState.update {
+                            it.copy(
+                                isCheckingAppUpdate = false,
+                                availableAppUpdate = null,
+                                showAppUpdateDialog = false,
+                                snackbarMessage = if (manual) {
+                                    "Aplikasi sudah menggunakan versi terbaru (v${BuildConfig.VERSION_NAME})."
+                                } else {
+                                    it.snackbarMessage
+                                }
+                            )
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    transientState.update {
+                        it.copy(
+                            isCheckingAppUpdate = false,
+                            snackbarMessage = if (manual) {
+                                err.localizedMessage ?: "Gagal memeriksa pembaruan GitHub."
+                            } else {
+                                it.snackbarMessage
+                            }
+                        )
+                    }
+                }
+            )
         }
     }
 
@@ -3361,6 +3602,8 @@ class CustomerViewModel(
     companion object {
         private val USERNAME_REGEX = Regex("^[a-zA-Z0-9._-]{3,32}$")
         private val MENTION_REGEX = Regex("@([a-zA-Z0-9._-]{3,32})")
+        private const val APP_SETTING_GITHUB_REPO = "github_repo"
+        private const val UPDATE_CHECK_INTERVAL_MS = 15L * 60L * 1000L
 
         fun canEditInspection(customer: Customer, user: UserAccount?): Boolean {
             if (!customer.isToCompleted) return true

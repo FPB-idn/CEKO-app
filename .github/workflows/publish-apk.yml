@@ -8,6 +8,7 @@ on:
     paths:
       - apk-distribution/app-debug.apk
       - apk-distribution/app-debug.apk.sha256
+      - CHANGELOG.md
       - .github/workflows/publish-apk.yml
   workflow_dispatch:
 
@@ -24,8 +25,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
 
-      - name: Validate prebuilt APK and SHA-256 checksum
+      - name: Validate prebuilt APK, version metadata, and Indonesian changelog
         id: validate
         shell: bash
         run: |
@@ -59,13 +62,47 @@ jobs:
 
           unzip -tq "$APK_FILE"
 
+          APP_GRADLE="app/build.gradle.kts"
+          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' "$APP_GRADLE" | head -n1 | sed -E 's/.*=\s*([0-9]+).*/\1/' || echo "4")
+          VERSION_NAME=$(grep -E '^\s*versionName\s*=' "$APP_GRADLE" | head -n1 | sed -E 's/.*=\s*"([^"]+)".*/\1/' || echo "2.2.20261208")
+          VERSION_CODE="${VERSION_CODE:-4}"
+          VERSION_NAME="${VERSION_NAME:-2.2.20261208}"
+
           APK_SIZE=$(stat -c '%s' "$APK_FILE")
-          RELEASE_TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          RELEASE_TAG="v${VERSION_NAME}-b${GITHUB_RUN_NUMBER}"
+
+          CHANGELOG_TEXT=""
+          if [[ -f "CHANGELOG.md" ]]; then
+            CHANGELOG_TEXT=$(awk '
+              /^## / {
+                if (found) exit
+                found = 1
+                next
+              }
+              found { print }
+            ' CHANGELOG.md | sed '/./,$!d')
+          fi
+
+          if [[ -z "$CHANGELOG_TEXT" ]]; then
+            COMMITS=$(git log -n 5 --pretty=format:"- %s" || true)
+            CHANGELOG_TEXT="- Pembaruan aplikasi TOPCER v${VERSION_NAME} (Build #${GITHUB_RUN_NUMBER})."
+            if [[ -n "$COMMITS" ]]; then
+              CHANGELOG_TEXT="${CHANGELOG_TEXT}"$'\n'"${COMMITS}"
+            fi
+          fi
 
           {
             echo "apk_size=$APK_SIZE"
             echo "apk_sha256=$ACTUAL_SHA256"
             echo "release_tag=$RELEASE_TAG"
+            echo "version_name=$VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "changelog_id<<EOF_CHANGELOG"
+            echo "$CHANGELOG_TEXT"
+            echo "EOF_CHANGELOG"
           } >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release and upload APK asset
@@ -73,29 +110,37 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.validate.outputs.release_tag }}
+          VERSION_NAME: ${{ steps.validate.outputs.version_name }}
+          VERSION_CODE: ${{ steps.validate.outputs.version_code }}
           APK_SIZE: ${{ steps.validate.outputs.apk_size }}
           APK_SHA256: ${{ steps.validate.outputs.apk_sha256 }}
+          CHANGELOG_ID: ${{ steps.validate.outputs.changelog_id }}
         shell: bash
         run: |
           set -euo pipefail
 
           printf -v RELEASE_NOTES '%s\n' \
-            "Prebuilt Android Debug APK compiled in Google AI Studio." \
-            "- Application: TOPCER v2.1" \
-            "- Version: 2.1.20261202 (code 3)" \
+            "Rilis otomatis APK Android TOPCER P2TL." \
+            "- Aplikasi: TOPCER v${VERSION_NAME}" \
+            "- Version: ${VERSION_NAME} (code ${VERSION_CODE})" \
+            "- Build: ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
             "- Application ID: com.aistudio.pelangganmap.vqtrmn" \
             "- Asset: app-debug.apk" \
-            "- Size (bytes): ${APK_SIZE}" \
-            "- SHA-256: \`${APK_SHA256}\`"
+            "- Ukuran (bytes): ${APK_SIZE}" \
+            "- SHA-256: \`${APK_SHA256}\`" \
+            "" \
+            "### Catatan Perubahan (Changelog)" \
+            "${CHANGELOG_ID}"
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" apk-distribution/app-debug.apk --clobber
+            gh release edit "$RELEASE_TAG" --notes "$RELEASE_NOTES"
           else
             gh release create "$RELEASE_TAG" \
               apk-distribution/app-debug.apk \
               --target "$GITHUB_SHA" \
               --latest \
-              --title "TOPCER v2.1 (Debug Build ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT})" \
+              --title "TOPCER v${VERSION_NAME} (Build ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT})" \
               --notes "$RELEASE_NOTES"
           fi
 
@@ -106,6 +151,8 @@ jobs:
         if: success()
         env:
           RELEASE_TAG: ${{ steps.validate.outputs.release_tag }}
+          VERSION_NAME: ${{ steps.validate.outputs.version_name }}
+          VERSION_CODE: ${{ steps.validate.outputs.version_code }}
           APK_SIZE: ${{ steps.validate.outputs.apk_size }}
           APK_SHA256: ${{ steps.validate.outputs.apk_sha256 }}
           RELEASE_URL: ${{ steps.release.outputs.release_url }}
@@ -115,7 +162,7 @@ jobs:
             echo "## APK Release Summary"
             echo ""
             echo "- **Status:** SUCCESSFUL"
-            echo "- **Application:** TOPCER v2.1"
+            echo "- **Application:** TOPCER v${VERSION_NAME} (code ${VERSION_CODE})"
             echo "- **Application ID:** \`com.aistudio.pelangganmap.vqtrmn\`"
             echo "- **Release Tag:** \`${RELEASE_TAG}\`"
             echo "- **APK Size:** ${APK_SIZE} bytes"

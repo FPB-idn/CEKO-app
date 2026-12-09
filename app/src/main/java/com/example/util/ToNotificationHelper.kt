@@ -25,6 +25,10 @@ object ToNotificationHelper {
     private const val CHAT_CHANNEL_NAME = "Chat Tim P2TL"
     private const val CHAT_CHANNEL_DESC = "Notifikasi pesan baru, balasan, dan mention @nama di Chat Tim"
 
+    private const val UPDATE_CHANNEL_ID = "ceko_app_updates"
+    private const val UPDATE_CHANNEL_NAME = "Pembaruan Aplikasi TOPCER"
+    private const val UPDATE_CHANNEL_DESC = "Notifikasi pembaruan versi APK GitHub beserta changelog Bahasa Indonesia"
+
     fun hasNotificationPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
@@ -58,6 +62,17 @@ object ToNotificationHelper {
                         NotificationManager.IMPORTANCE_HIGH
                     ).apply {
                         description = CHAT_CHANNEL_DESC
+                    }
+                )
+            }
+            if (manager.getNotificationChannel(UPDATE_CHANNEL_ID) == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        UPDATE_CHANNEL_ID,
+                        UPDATE_CHANNEL_NAME,
+                        NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = UPDATE_CHANNEL_DESC
                     }
                 )
             }
@@ -171,15 +186,51 @@ object ToNotificationHelper {
         }
     }
 
+    fun showAppUpdateNotification(
+        context: Context,
+        versionLabel: String,
+        changelogIndonesian: String
+    ) {
+        ensureChannel(context)
+        if (!hasNotificationPermission(context)) return
+
+        val title = "Pembaruan TOPCER $versionLabel Tersedia"
+        val body = changelogIndonesian.take(360)
+        val pendingIntent = buildMainPendingIntent(
+            context = context,
+            requestCode = 1004,
+            openUpdateDialog = true
+        )
+
+        val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notif_bolt)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(30001, notification)
+        }
+    }
+
     private fun buildMainPendingIntent(
         context: Context,
         requestCode: Int,
-        openTab: String = ""
+        openTab: String = "",
+        openUpdateDialog: Boolean = false
     ): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             if (openTab.isNotBlank()) {
                 putExtra("open_tab", openTab)
+            }
+            if (openUpdateDialog) {
+                putExtra("open_update_dialog", true)
             }
         }
         return PendingIntent.getActivity(

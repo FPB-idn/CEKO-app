@@ -24,6 +24,8 @@ private enum class CsvColKind {
     KATEGORI_DLPD,
     SUB_DLPD,
     TANGGAL_PERIKSA,
+    TANGGAL_UPLOAD_TO,
+    TERAKHIR_DIPERIKSA_EPM,
     IGNORED,
     CATEGORY,
     LAT,
@@ -61,6 +63,8 @@ object CsvParser {
         "kategori DLPD",
         "Sub DLPD",
         "Tanggal Terakhir diperiksa",
+        "Tanggal Upload TO",
+        "Terakhir Diperiksa EPM",
         "Keterangan tambahan"
     )
 
@@ -79,6 +83,8 @@ object CsvParser {
         "kategori_dlpd",
         "sub_dlpd",
         "tanggal_terakhir_diperiksa",
+        "tanggal_upload_to",
+        "terakhir_diperiksa_epm",
         "latitude",
         "longitude",
         "maps_url",
@@ -106,6 +112,8 @@ object CsvParser {
         "Tiang",
         "Kategori DLPD",
         "Sub DLPD",
+        "Tanggal Upload TO (EPM)",
+        "Terakhir Diperiksa (EPM)",
         "Status Pemeriksaan",
         "Alasan / Catatan",
         "Petugas Pemeriksa",
@@ -276,6 +284,8 @@ object CsvParser {
             key in KATEGORI_DLPD_KEYS -> CsvColKind.KATEGORI_DLPD
             key in SUB_DLPD_KEYS -> CsvColKind.SUB_DLPD
             key in TANGGAL_PERIKSA_KEYS -> CsvColKind.TANGGAL_PERIKSA
+            key in TANGGAL_UPLOAD_TO_KEYS -> CsvColKind.TANGGAL_UPLOAD_TO
+            key in TERAKHIR_DIPERIKSA_EPM_KEYS -> CsvColKind.TERAKHIR_DIPERIKSA_EPM
             key in LEGACY_IGNORED_METER_KEYS -> CsvColKind.IGNORED
             key in INTERNAL_IGNORED_KEYS -> CsvColKind.IGNORED
             key in CATEGORY_KEYS -> CsvColKind.CATEGORY
@@ -319,6 +329,8 @@ object CsvParser {
         var kategoriDlpd = ""
         var subDlpd = ""
         var tanggalTerakhirDiperiksa = ""
+        var tanggalUploadTo = ""
+        var terakhirDiperiksaEpm = ""
         var latRaw: String? = null
         var lngRaw: String? = null
         var geotagRaw: String? = null
@@ -355,6 +367,8 @@ object CsvParser {
                 CsvColKind.KATEGORI_DLPD -> if (kategoriDlpd.isBlank()) kategoriDlpd = value
                 CsvColKind.SUB_DLPD -> if (subDlpd.isBlank()) subDlpd = value
                 CsvColKind.TANGGAL_PERIKSA -> if (tanggalTerakhirDiperiksa.isBlank()) tanggalTerakhirDiperiksa = value
+                CsvColKind.TANGGAL_UPLOAD_TO -> if (tanggalUploadTo.isBlank()) tanggalUploadTo = value
+                CsvColKind.TERAKHIR_DIPERIKSA_EPM -> if (terakhirDiperiksaEpm.isBlank()) terakhirDiperiksaEpm = value
                 CsvColKind.IGNORED -> Unit
                 CsvColKind.CATEGORY -> if (category.isBlank()) category = value
                 CsvColKind.LAT -> if (latRaw.isNullOrBlank()) latRaw = value
@@ -409,6 +423,8 @@ object CsvParser {
             kategoriDlpd = kategoriDlpd.ifBlank { resolvedCategory },
             subDlpd = subDlpd,
             tanggalTerakhirDiperiksa = tanggalTerakhirDiperiksa,
+            tanggalUploadTo = tanggalUploadTo,
+            terakhirDiperiksaEpm = terakhirDiperiksaEpm,
             latitude = resolvedCoords?.first,
             longitude = resolvedCoords?.second,
             mapsUrl = mapsUrl,
@@ -447,6 +463,8 @@ object CsvParser {
             appendCsvField(lineSb, c.effectiveDlpdCategory)
             appendCsvField(lineSb, c.subDlpd)
             appendCsvField(lineSb, c.tanggalTerakhirDiperiksa)
+            appendCsvField(lineSb, c.tanggalUploadTo)
+            appendCsvField(lineSb, c.terakhirDiperiksaEpm)
             appendCsvField(lineSb, c.latitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty())
             appendCsvField(lineSb, c.longitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty())
             appendCsvField(lineSb, c.mapsUrl)
@@ -506,6 +524,8 @@ object CsvParser {
                 c.effectiveDlpdCategory,
                 c.subDlpd,
                 c.tanggalTerakhirDiperiksa,
+                c.tanggalUploadTo,
+                c.terakhirDiperiksaEpm,
                 c.notes
             )
             sb.appendLine(cols.joinToString(",") { escapeCsvCell(it) })
@@ -689,6 +709,8 @@ object CsvParser {
             c.tiang,
             c.effectiveDlpdCategory,
             c.subDlpd,
+            c.tanggalUploadTo,
+            c.displayTerakhirDiperiksaDatabase,
             c.resolvedInspectionStatus.label,
             c.inspectionReason,
             c.inspectedBy,
@@ -848,6 +870,19 @@ object CsvParser {
         "tgl periksa",
         "terakhir diperiksa",
         "tanggal pemeriksaan"
+    )
+    private val TANGGAL_UPLOAD_TO_KEYS = setOf(
+        "tanggal upload to",
+        "tgl upload to",
+        "upload to",
+        "tanggal upload",
+        "tgl upload"
+    )
+    private val TERAKHIR_DIPERIKSA_EPM_KEYS = setOf(
+        "terakhir diperiksa epm",
+        "tanggal terakhir diperiksa epm",
+        "tgl terakhir diperiksa epm",
+        "status periksa epm"
     )
     private val PHONE_KEYS = setOf("telepon", "telp", "no telp", "phone", "hp", "no hp", "nomor hp", "whatsapp", "wa", "no wa", "kontak")
     private val EMAIL_KEYS = setOf("email", "e mail", "surel")

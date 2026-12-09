@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Directions
@@ -898,9 +899,6 @@ fun CustomerCard(
                 if (customer.garduTiangSummary.isNotBlank()) {
                     InfoPillChip(text = customer.garduTiangSummary)
                 }
-                if (customer.tanggalTerakhirDiperiksa.isNotBlank()) {
-                    InfoPillChip(text = "Periksa: ${customer.tanggalTerakhirDiperiksa}")
-                }
                 if (customer.hasValidCoordinates) {
                     InfoPillChip(text = "Geotag: ${customer.geotagString}", isMono = true)
                 } else {
@@ -929,6 +927,47 @@ fun CustomerCard(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("card_epm_metadata_${customer.id}")
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Upload TO: ${customer.displayUploadToDate}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Periksa: ${customer.displayTerakhirDiperiksaDatabase}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = Customer.EPM_SOURCE_NOTE,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
@@ -1720,15 +1759,21 @@ fun CustomerDetailBottomSheet(
                         }
                     )
 
-                    if (customer.tanggalTerakhirDiperiksa.isNotBlank()) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        DetailInfoRow(
-                            icon = Icons.Rounded.CalendarToday,
-                            label = "Tanggal Terakhir Diperiksa",
-                            value = customer.tanggalTerakhirDiperiksa,
-                            isMono = true
-                        )
-                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    DetailInfoRow(
+                        icon = Icons.Rounded.CloudUpload,
+                        label = "Tanggal Upload TO (${Customer.EPM_SOURCE_NOTE})",
+                        value = customer.displayUploadToDate,
+                        isMono = true
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    DetailInfoRow(
+                        icon = Icons.Rounded.CalendarToday,
+                        label = "Data Terakhir Diperiksa (${Customer.EPM_SOURCE_NOTE})",
+                        value = customer.displayTerakhirDiperiksaDatabase,
+                        isMono = true
+                    )
 
                     if (customer.hasValidCoordinates) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -1781,8 +1826,11 @@ fun CustomerDetailBottomSheet(
 
             val visibleExtras = remember(customer.extraFields) {
                 customer.extraFields.filterKeys { k ->
-                    val norm = k.trim().lowercase()
-                    norm != "updated_at_ms" && norm != "created_at_ms"
+                    val norm = k.trim().lowercase().replace(" ", "_")
+                    norm != "updated_at_ms" &&
+                        norm != "created_at_ms" &&
+                        norm != "tanggal_upload_to" &&
+                        norm != "terakhir_diperiksa_epm"
                 }
             }
             if (visibleExtras.isNotEmpty()) {
@@ -2438,6 +2486,8 @@ fun CustomerFormDialog(
     }
     var subDlpd by remember { mutableStateOf(initialCustomer?.subDlpd.orEmpty()) }
     var tanggalDiperiksa by remember { mutableStateOf(initialCustomer?.tanggalTerakhirDiperiksa.orEmpty()) }
+    var tanggalUploadTo by remember { mutableStateOf(initialCustomer?.tanggalUploadTo.orEmpty()) }
+    var terakhirDiperiksaEpm by remember { mutableStateOf(initialCustomer?.terakhirDiperiksaEpm.orEmpty()) }
     var notes by remember { mutableStateOf(initialCustomer?.notes.orEmpty()) }
     var nameError by remember { mutableStateOf(false) }
     var isFetchingGps by remember { mutableStateOf(false) }
@@ -2716,6 +2766,29 @@ fun CustomerFormDialog(
                         Text("Hari Ini", style = MaterialTheme.typography.labelSmall)
                     }
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = tanggalUploadTo,
+                        onValueChange = { tanggalUploadTo = it },
+                        label = { Text("Upload TO (EPM)") },
+                        placeholder = { Text("YYYY-MM-DD") },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = terakhirDiperiksaEpm,
+                        onValueChange = { terakhirDiperiksaEpm = it },
+                        label = { Text("Diperiksa (EPM)") },
+                        placeholder = { Text("BELUM PERIKSA") },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
 
                 // Geotagging Section (Latitude & Longitude)
                 Text(
@@ -2854,12 +2927,24 @@ fun CustomerFormDialog(
                             kategoriDlpd = cleanDlpd,
                             subDlpd = subDlpd.trim(),
                             tanggalTerakhirDiperiksa = tanggalDiperiksa.trim(),
+                            tanggalUploadTo = tanggalUploadTo.trim(),
+                            terakhirDiperiksaEpm = terakhirDiperiksaEpm.trim(),
                             latitude = parsedGeo?.first,
                             longitude = parsedGeo?.second,
                             mapsUrl = initialCustomer?.mapsUrl.orEmpty(),
                             housePhotoUrl = housePhotoUrl.trim(),
                             notes = notes.trim(),
-                            extraFields = initialCustomer?.extraFields.orEmpty()
+                            extraFields = initialCustomer?.extraFields.orEmpty(),
+                            isGeocoded = initialCustomer?.isGeocoded ?: false,
+                            inspectionStatus = initialCustomer?.inspectionStatus.orEmpty(),
+                            inspectionReason = initialCustomer?.inspectionReason.orEmpty(),
+                            inspectedBy = initialCustomer?.inspectedBy.orEmpty(),
+                            inspectedAtMs = initialCustomer?.inspectedAtMs ?: 0L,
+                            inspectionPhotoUrl = initialCustomer?.inspectionPhotoUrl.orEmpty(),
+                            inspectionPhotoTimestampMs = initialCustomer?.inspectionPhotoTimestampMs ?: 0L,
+                            inspectionPhotoLat = initialCustomer?.inspectionPhotoLat,
+                            inspectionPhotoLng = initialCustomer?.inspectionPhotoLng,
+                            gpsCorrected = initialCustomer?.gpsCorrected ?: false
                         )
                     )
                 },
