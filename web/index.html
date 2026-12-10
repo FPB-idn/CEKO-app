@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TOPCER v2.3 • Web Admin Dashboard P2TL</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- LOGIN VIEW (Admin Only) -->
+    <section id="login-view" class="login-shell">
+      <div class="login-card">
+        <div class="brand-header">
+          <div class="brand-badge">⚡</div>
+          <div>
+            <h1>TOPCER v2.3 Web Admin</h1>
+            <p>Portal Kendali Data TO, Peta &amp; Petugas • Sinkron Real-Time dengan App Mobile</p>
+          </div>
+        </div>
+
+        <div class="notice-banner info">
+          <strong>Khusus User Admin:</strong> Hanya akun dengan role <code>ADMIN</code> aktif yang dapat masuk. Token Turso hanya disimpan sementara di memori sesi browser.
+        </div>
+
+        <form id="login-form" class="form-stack" autocomplete="off">
+          <div class="field-group">
+            <label for="login-endpoint">URL Database Turso (LibSQL / HTTPS)</label>
+            <input
+              id="login-endpoint"
+              type="text"
+              required
+              placeholder="libsql://ceko-cekto-fpb-1.aws-ap-southeast-1.turso.io"
+            />
+          </div>
+
+          <div class="field-group">
+            <label for="login-token">Token Database Turso (Auth Token)</label>
+            <div class="input-with-btn">
+              <input
+                id="login-token"
+                type="password"
+                required
+                placeholder="Tempel ONLINE_SQL_AUTH_TOKEN"
+              />
+              <button type="button" id="toggle-token-vis" class="btn btn-ghost btn-sm">Lihat</button>
+            </div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="field-group">
+              <label for="login-username">Username Admin</label>
+              <input
+                id="login-username"
+                type="text"
+                required
+                placeholder="Contoh: admin"
+                autocomplete="username"
+              />
+            </div>
+
+            <div class="field-group">
+              <label for="login-password">Password Admin</label>
+              <div class="input-with-btn">
+                <input
+                  id="login-password"
+                  type="password"
+                  required
+                  placeholder="Masukkan password admin"
+                  autocomplete="current-password"
+                />
+                <button type="button" id="toggle-pass-vis" class="btn btn-ghost btn-sm">Lihat</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="login-error" class="notice-banner error hidden" role="alert"></div>
+
+          <button type="submit" id="login-submit-btn" class="btn btn-primary btn-lg">
+            Masuk sebagai Admin &amp; Sinkron Turso
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <!-- DASHBOARD SHELL -->
+    <section id="dashboard-view" class="dashboard-shell hidden">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand-badge sm">⚡</div>
+          <div>
+            <div class="topbar-title">TOPCER v2.3 <span class="pill pill-accent">Admin Web</span></div>
+            <div id="sync-status-line" class="topbar-sub">Menghubungkan ke database Turso…</div>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <span id="admin-identity-badge" class="pill pill-neutral"></span>
+          <button type="button" id="btn-sync-now" class="btn btn-secondary">
+            ↻ Sinkron Sekarang
+          </button>
+          <button type="button" id="btn-logout" class="btn btn-danger-outline">
+            Keluar
+          </button>
+        </div>
+      </header>
+
+      <nav class="tabbar" aria-label="Navigasi Admin">
+        <button type="button" class="tab-btn active" data-tab="to">📋 Data &amp; Edit TO</button>
+        <button type="button" class="tab-btn" data-tab="map">🗺️ Peta TO &amp; Petugas</button>
+        <button type="button" class="tab-btn" data-tab="upload">📤 Upload CSV TO</button>
+        <button type="button" class="tab-btn" data-tab="users">👷 Entri &amp; Kelola Petugas</button>
+      </nav>
+
+      <main class="main-content">
+        <!-- KPI SUMMARY STRIP -->
+        <section class="kpi-grid" aria-label="Ringkasan Data">
+          <article class="kpi-card">
+            <span class="kpi-label">Total TO Database</span>
+            <strong id="kpi-total-to" class="kpi-value">0</strong>
+            <span class="kpi-foot">data diambil dari EPM &amp; Turso</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Sudah Diperiksa</span>
+            <strong id="kpi-done-to" class="kpi-value text-success">0</strong>
+            <span id="kpi-progress-pct" class="kpi-foot">0% selesai</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Belum Diperiksa</span>
+            <strong id="kpi-pending-to" class="kpi-value text-warn">0</strong>
+            <span class="kpi-foot">Siap tindak lanjut petugas</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Petugas Aktif / Online</span>
+            <strong id="kpi-users-online" class="kpi-value text-primary">0 / 0</strong>
+            <span class="kpi-foot">Sinkron dengan app mobile</span>
+          </article>
+        </section>
+
+        <!-- TAB 1: DATA & EDIT TO -->
+        <section id="tab-to" class="tab-panel active">
+          <div class="panel-card">
+            <div class="toolbar">
+              <div class="toolbar-filters">
+                <input
+                  id="to-search"
+                  type="search"
+                  class="search-input"
+                  placeholder="Cari IDPEL, Nama, Alamat, Gardu, Tiang, Petugas, Sub DLPD…"
+                />
+                <select id="to-status-filter">
+                  <option value="ALL">Semua Status</option>
+                  <option value="BELUM_DIPERIKSA">Belum Diperiksa</option>
+                  <option value="COMPLETED">Semua Sudah Diperiksa</option>
+                  <option value="SUDAH_PERIKSA">Sudah Periksa</option>
+                  <option value="TIDAK_KETEMU">Tidak Ketemu</option>
+                  <option value="ALASAN_LAIN">Alasan Lain</option>
+                </select>
+                <select id="to-dlpd-filter">
+                  <option value="ALL">Semua Kategori DLPD</option>
+                </select>
+              </div>
+              <div class="toolbar-actions">
+                <button type="button" id="btn-add-to" class="btn btn-primary">+ Tambah TO</button>
+                <button type="button" id="btn-export-csv" class="btn btn-secondary">⬇ Export Rekap CSV</button>
+              </div>
+            </div>
+
+            <div class="table-meta-row">
+              <span id="to-filter-summary" class="muted">Menampilkan 0 data</span>
+              <div class="pagination-controls">
+                <button type="button" id="btn-page-prev" class="btn btn-ghost btn-sm">← Sebelumnya</button>
+                <span id="to-page-label" class="muted">Halaman 1 / 1</span>
+                <button type="button" id="btn-page-next" class="btn btn-ghost btn-sm">Berikutnya →</button>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>IDPEL &amp; Pelanggan</th>
+                    <th>Tarif / Daya &amp; Gardu</th>
+                    <th>Kriteria DLPD (EPM)</th>
+                    <th>Status Pemeriksaan</th>
+                    <th>Lokasi &amp; Foto</th>
+                    <th>Aksi Admin</th>
+                  </tr>
+                </thead>
+                <tbody id="to-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: PETA TO & PETUGAS -->
+        <section id="tab-map" class="tab-panel hidden">
+          <div class="panel-card">
+            <div class="toolbar">
+              <div>
+                <h3>Peta Sebaran TO &amp; Posisi Petugas</h3>
+                <p class="muted">Menampilkan hingga 1.500 titik TO terfilter agar peta tetap responsif.</p>
+              </div>
+              <div class="toolbar-actions">
+                <span class="legend-item"><i class="dot dot-red"></i> Belum Periksa</span>
+                <span class="legend-item"><i class="dot dot-green"></i> Sudah Periksa</span>
+                <span class="legend-item"><i class="dot dot-amber"></i> Kendala / Lainnya</span>
+                <span class="legend-item"><i class="dot dot-blue"></i> Petugas Online</span>
+                <button type="button" id="btn-fit-map" class="btn btn-secondary btn-sm">Pusatkan Peta</button>
+              </div>
+            </div>
+            <div id="map-container" class="map-box"></div>
+          </div>
+        </section>
+
+        <!-- TAB 3: UPLOAD CSV TO -->
+        <section id="tab-upload" class="tab-panel hidden">
+          <div class="panel-card">
+            <h3>Upload Data TO Baru via CSV (Sinkron ke App Mobile)</h3>
+            <p class="muted">
+              Mendukung pemisah koma (<code>,</code>) maupun titik koma (<code>;</code>) dengan kolom seperti
+              <code>NO, IDPELANGGAN, Nama, Alamat, Tarif, Daya, Gardu, Tiang, Latitude, Longitude, kategori DLPD, Sub DLPD, Tanggal Upload TO, Terakhir Diperiksa EPM</code>.
+            </p>
+
+            <div class="upload-box">
+              <input id="csv-file-input" type="file" accept=".csv,text/csv" />
+              <label class="checkbox-row">
+                <input id="csv-keep-inspections" type="checkbox" checked />
+                <span>Pertahankan hasil pemeriksaan &amp; foto petugas yang sudah ada untuk IDPEL yang sama</span>
+              </label>
+            </div>
+
+            <div id="csv-preview-box" class="hidden">
+              <div id="csv-preview-summary" class="notice-banner info"></div>
+              <div id="csv-upload-progress-wrap" class="progress-wrap hidden">
+                <div class="progress-bar-bg">
+                  <div id="csv-upload-progress-bar" class="progress-bar-fill"></div>
+                </div>
+                <span id="csv-upload-progress-text" class="muted">Mengunggah…</span>
+              </div>
+              <div class="toolbar-actions" style="margin: 12px 0;">
+                <button type="button" id="btn-start-csv-upload" class="btn btn-primary">
+                  ☁ Upload &amp; Sinkronkan ke Database Turso
+                </button>
+                <button type="button" id="btn-clear-csv-preview" class="btn btn-ghost">Batal</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>No</th>
+                      <th>IDPEL</th>
+                      <th>Nama</th>
+                      <th>Kategori DLPD</th>
+                      <th>Tanggal Upload TO</th>
+                      <th>Koordinat</th>
+                    </tr>
+                  </thead>
+                  <tbody id="csv-preview-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: ENTRI & KELOLA PETUGAS -->
+        <section id="tab-users" class="tab-panel hidden">
+          <div class="two-col-grid">
+            <div class="panel-card">
+              <div class="toolbar">
+                <h3>Daftar Akun &amp; Petugas Lapangan</h3>
+                <button type="button" id="btn-add-user" class="btn btn-primary">+ Entri Petugas Baru</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Nama &amp; Username</th>
+                      <th>Role &amp; Status</th>
+                      <th>Progres &amp; GPS</th>
+                      <th>Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody id="users-table-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <h3>Aktivitas Pemeriksaan Terbaru (Mobile)</h3>
+              <p class="muted">Catatan pemeriksaan petugas terbaru dari tabel <code>admin_notifications</code>.</p>
+              <div id="admin-notifications-list" class="notif-list"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </section>
+
+    <!-- MODAL EDIT / TAMBAH TO -->
+    <div id="modal-to" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-lg">
+        <div class="modal-header">
+          <h3 id="modal-to-title">Edit Data TO</h3>
+          <button type="button" id="close-modal-to" class="btn btn-ghost btn-sm">✕</button>
+        </div>
+        <form id="form-to" class="form-stack">
+          <input type="hidden" id="to-field-id" />
+          <div class="form-row-3">
+            <div class="field-group">
+              <label for="to-field-no">No Urut</label>
+              <input id="to-field-no" type="text" />
+            </div>
+            <div class="field-group">
+              <label for="to-field-idpel">IDPELANGGAN *</label>
+              <input id="to-field-idpel" type="text" required />
+            </div>
+            <div class="field-group">
+              <label for="to-field-nama">Nama Pelanggan *</label>
+              <input id="to-field-nama" type="text" required />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="to-field-alamat">Alamat</label>
+            <input id="to-field-alamat" type="text" />
+          </div>
+
+          <div class="form-row-4">
+            <div class="field-group">
+              <label for="to-field-tarif">Tarif</label>
+              <input id="to-field-tarif" type="text" />
+            </div>
+            <div class="field-group">
+              <label for="to-field-daya">Daya</label>
+              <input id="to-field-daya" type="text" />
+            </div>
+            <div class="field-group">
+              <label for="to-field-gardu">Gardu</label>
+              <input id="to-field-gardu" type="text" />
+            </div>
+            <div class="field-group">
+              <label for="to-field-tiang">Tiang</label>
+              <input id="to-field-tiang" type="text" />
+            </div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="field-group">
+              <label for="to-field-dlpd">Kategori DLPD</label>
+              <input id="to-field-dlpd" type="text" placeholder="Normal / DLPD..." />
+            </div>
+            <div class="field-group">
+              <label for="to-field-subdlpd">Sub DLPD</label>
+              <input id="to-field-subdlpd" type="text" />
+            </div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="field-group">
+              <label for="to-field-upload-to">Tanggal Upload TO (EPM)</label>
+              <input id="to-field-upload-to" type="text" placeholder="YYYY-MM-DD" />
+            </div>
+            <div class="field-group">
+              <label for="to-field-epm">Terakhir Diperiksa (EPM)</label>
+              <input id="to-field-epm" type="text" placeholder="BELUM PERIKSA / tanggal" />
+            </div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="field-group">
+              <label for="to-field-lat">Latitude</label>
+              <input id="to-field-lat" type="number" step="any" placeholder="-6.78..." />
+            </div>
+            <div class="field-group">
+              <label for="to-field-lng">Longitude</label>
+              <input id="to-field-lng" type="number" step="any" placeholder="106.78..." />
+            </div>
+          </div>
+
+          <div class="divider-title">Hasil Pemeriksaan Lapangan (Sinkron ke Mobile)</div>
+          <div class="form-row-2">
+            <div class="field-group">
+              <label for="to-field-status">Status Pemeriksaan</label>
+              <select id="to-field-status">
+                <option value="">Belum Diperiksa</option>
+                <option value="SUDAH_PERIKSA">Sudah Periksa</option>
+                <option value="TIDAK_KETEMU">Tidak Ketemu</option>
+                <option value="ALASAN_LAIN">Alasan Lain</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="to-field-inspected-by">Petugas Pemeriksa</label>
+              <input id="to-field-inspected-by" type="text" placeholder="Nama petugas" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="to-field-reason">Alasan / Catatan Pemeriksaan</label>
+            <textarea id="to-field-reason" rows="2"></textarea>
+          </div>
+
+          <div class="field-group">
+            <label for="to-field-notes">Keterangan Tambahan TO</label>
+            <textarea id="to-field-notes" rows="2"></textarea>
+          </div>
+
+          <label class="checkbox-row">
+            <input id="to-field-gps-corrected" type="checkbox" />
+            <span>Tandai titik koordinat sudah dikoreksi GPS</span>
+          </label>
+
+          <div class="modal-footer">
+            <button type="button" id="cancel-modal-to" class="btn btn-ghost">Batal</button>
+            <button type="submit" id="save-modal-to" class="btn btn-primary">Simpan ke Database Turso</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- MODAL ENTRI / EDIT PETUGAS -->
+    <div id="modal-user" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="modal-user-title">Entri Petugas Baru</h3>
+          <button type="button" id="close-modal-user" class="btn btn-ghost btn-sm">✕</button>
+        </div>
+        <form id="form-user" class="form-stack">
+          <input type="hidden" id="user-field-uid" />
+          <input type="hidden" id="user-field-created" />
+          <div class="field-group">
+            <label for="user-field-fullname">Nama Lengkap Petugas *</label>
+            <input id="user-field-fullname" type="text" required placeholder="Nama lengkap petugas" />
+          </div>
+          <div class="field-group">
+            <label for="user-field-username">Username Login *</label>
+            <input id="user-field-username" type="text" required placeholder="tanpa spasi, min 3 karakter" />
+          </div>
+          <div class="field-group">
+            <label for="user-field-password">Password <span id="user-password-hint">(min. 6 karakter)</span></label>
+            <input id="user-field-password" type="password" placeholder="Minimal 6 karakter" />
+          </div>
+          <div class="form-row-2">
+            <div class="field-group">
+              <label for="user-field-role">Role Akses</label>
+              <select id="user-field-role">
+                <option value="VIEWER">Petugas Lapangan (Mobile Only)</option>
+                <option value="ADMIN">Admin (Web + Mobile Penuh)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="user-field-active">Status Akun</label>
+              <select id="user-field-active">
+                <option value="1">Aktif</option>
+                <option value="0">Nonaktif</option>
+              </select>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" id="cancel-modal-user" class="btn btn-ghost">Batal</button>
+            <button type="submit" id="save-modal-user" class="btn btn-primary">Simpan Akun ke Turso</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- TOAST -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
