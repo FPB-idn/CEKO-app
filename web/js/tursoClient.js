@@ -255,10 +255,12 @@ export function buildUpsertCustomerStatement(customer, monotonicServerTimestamp 
 }
 
 export class TursoClient {
-  constructor(endpointUrl, authToken, fetchImpl = globalThis.fetch) {
+  constructor(endpointUrl, authToken, fetchImpl = null) {
     this.endpointUrl = normalizePipelineUrl(endpointUrl);
     this.authToken = String(authToken || "").trim();
-    this.fetchImpl = fetchImpl;
+    this.fetchImpl = fetchImpl
+      ? (url, init) => fetchImpl(url, init)
+      : (url, init) => globalThis.fetch(url, init);
   }
 
   async executePipeline(statements) {

@@ -155,3 +155,23 @@ test("buildKeysetRangePartitions and parameterized customer upsert match mobile 
   assert.match(stmt.sql, /ON CONFLICT\(id\) DO UPDATE SET/);
   assert.equal(stmt.args.length, 30);
 });
+
+test("TursoClient invokes fetch without TursoClient as this binding", async () => {
+  let observedThis = "unset";
+  function strictFetch() {
+    "use strict";
+    observedThis = this;
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ results: [] })
+    });
+  }
+  const client = new TursoClient(
+    "libsql://ceko-cekto-fpb-1.aws-ap-southeast-1.turso.io",
+    "dummy-test-token",
+    strictFetch
+  );
+  await client.executePipeline([{ sql: "SELECT 1" }]);
+  assert.equal(observedThis, undefined);
+});
