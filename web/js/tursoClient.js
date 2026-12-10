@@ -264,12 +264,62 @@ export function sanitizeTursoToken(rawToken) {
 }
 
 export class TursoClient {
-  constructor(endpointUrl, authToken, fetchImpl = null) {
-    this.endpointUrl = normalizePipelineUrl(endpointUrl);
-    this.authToken = sanitizeTursoToken(authToken);
+  constructor(endpointUrl, authToken, fetchImpl = null, options = {}) {
+    this.isProxy = Boolean(options.isProxy);
+    this.endpointUrl = this.isProxy
+      ? String(endpointUrl || "/api/turso")
+      : normalizePipelineUrl(endpointUrl);
+    this.authToken = this.isProxy ? String(authToken || "").trim() : sanitizeTursoToken(authToken);
     this.fetchImpl = fetchImpl
       ? (url, init) => fetchImpl(url, init)
       : (url, init) => globalThis.fetch(url, init);
+  }
+
+  static async probeServerProxy(fetchImpl = null) {
+    const f = fetchImpl ? (u, i) => fetchImpl(u, i) : (u, i) => globalThis.fetch(u, i);
+    try {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
+      const res = await f("/api/turso", {
+        method: "GET",
+        signal: controller ? controller.signal : undefined
+      });
+      if (timer) clearTimeout(timer);
+      if (!res.ok) return { serverConfigured: false };
+      const data = await res.json();
+      return {
+        serverConfigured: Boolean(data?.serverConfigured),
+        endpointDisplay: String(data?.endpointDisplay || DEFAULT_TURSO_ENDPOINT_URL)
+      };
+    } catch {
+      return { serverConfigured: false };
+    }
+  }
+
+  static async loginViaProxy(username, password, fetchImpl = null) {
+    const f = fetchImpl ? (u, i) => fetchImpl(u, i) : (u, i) => globalThis.fetch(u, i);
+    const cleanUser = String(username || "").trim().toLowerCase();
+    const cleanPass = String(password || "");
+    if (!cleanUser || !cleanPass) {
+      throw new Error("Username dan password admin wajib diisi.");
+    }
+    const res = await f("/api/turso", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "login",
+        username: cleanUser,
+        password: cleanPass
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.sessionToken || !data?.admin) {
+      throw new Error(data?.error || `Gagal login (${res.status}).`);
+    }
+    return {
+      admin: data.admin,
+      client: new TursoClient("/api/turso", data.sessionToken, fetchImpl, { isProxy: true })
+    };
   }
 
   async executePipeline(statements) {
@@ -277,9 +327,9 @@ export class TursoClient {
       throw new Error("URL Database Turso wajib diisi.");
     }
     if (!this.authToken) {
-      throw new Error("Token Database Turso wajib diisi.");
+      throw new Error(this.isProxy ? "Sesi Admin tidak valid. Silakan login ulang." : "Token Database Turso wajib diisi.");
     }
-    if (this.authToken.includes(":")) {
+    if (!this.isProxy && this.authToken.includes(":")) {
       throw new Error(
         "Format Token Database Turso tidak valid (terdapat karakter ':'). Masukkan JWT Database Token Turso asli (diawali 'eyJ...'), bukan prefix 'Bearer:' atau format key:secret."
       );
@@ -302,6 +352,13 @@ export class TursoClient {
 
     if (!response.ok) {
       const errBody = await response.text().catch(() => "");
+      if (this.isProxy && response.status === 401) {
+        let parsedErr = "";
+        try {
+          parsedErr = JSON.parse(errBody).error || "";
+        } catch {}
+        throw new Error(parsedErr || "Sesi Admin berakhir. Silakan login ulang.");
+      }
       if (response.status === 401 || response.status === 403) {
         throw new Error("Token Database Turso ditolak (401/403). Periksa ulang Auth Token.");
       }

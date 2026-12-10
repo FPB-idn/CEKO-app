@@ -491,9 +491,26 @@ input:focus, select:focus, textarea:focus {
   color: #0e3f87;
 }
 
+.notice-banner.success {
+  background: var(--success-soft);
+  color: #0a5c32;
+}
+
 .notice-banner.error {
   background: var(--danger-soft);
   color: #8f1d1d;
+}
+
+.btn-link-inline {
+  background: none;
+  border: none;
+  padding: 0;
+  margin-left: 6px;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .muted {

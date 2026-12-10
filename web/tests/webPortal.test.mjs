@@ -11,6 +11,7 @@ import {
   sanitizeExternalUrl,
   sanitizeTursoToken
 } from "../js/tursoClient.js";
+import { onRequestGet, onRequestPost } from "../../functions/api/turso.js";
 
 test("hashPassword produces Android-compatible v1 PBKDF2WithHmacSHA256 hash and verifies", async () => {
   const hash = await hashPassword("rahasia123");
@@ -187,4 +188,101 @@ test("sanitizeTursoToken strips quotes, ONLINE_SQL_AUTH_TOKEN=, and Bearer prefi
     "prefix:invalidtoken"
   );
   await assert.rejects(() => badClient.executePipeline([{ sql: "SELECT 1" }]), /Format Token Database Turso tidak valid/);
+});
+
+test("Cloudflare /api/turso hides server token, enforces Admin login, and protects SQL pipeline", async () => {
+  const env = {
+    TURSO_DATABASE_URL: "libsql://ceko-cekto-fpb-1.aws-ap-southeast-1.turso.io",
+    TURSO_AUTH_TOKEN: "test-server-secret-token"
+  };
+
+  const statusRes = await onRequestGet({ env });
+  const statusJson = await statusRes.json();
+  assert.equal(statusJson.serverConfigured, true);
+  assert.equal(JSON.stringify(statusJson).includes("test-server-secret-token"), false);
+
+  // Unauthenticated SQL pipeline request must return 401
+  const unauthRes = await onRequestPost({
+    env,
+    request: new Request("https://example.pages.dev/api/turso", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requests: [{ type: "execute", stmt: { sql: "SELECT 1" } }] })
+    })
+  });
+  assert.equal(unauthRes.status, 401);
+
+  const adminHash = await hashPassword("adminpass123");
+  const mockFetch = async (_url, init) => {
+    const auth = init.headers.Authorization;
+    assert.equal(auth, "Bearer test-server-secret-token");
+    const parsed = JSON.parse(init.body);
+    const firstSql = parsed.requests[0]?.stmt?.sql || "";
+    if (firstSql.includes("FROM users")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                type: "execute",
+                result: {
+                  rows: [
+                    [
+                      { type: "text", value: "adm-1" },
+                      { type: "text", value: "adm@local" },
+                      { type: "text", value: "Admin Web" },
+                      { type: "text", value: "fpb" },
+                      { type: "text", value: adminHash },
+                      { type: "text", value: "ADMIN" },
+                      { type: "integer", value: "1" },
+                      { type: "text", value: "" },
+                      { type: "text", value: "ulp_cicurug" },
+                      { type: "integer", value: "0" },
+                      { type: "integer", value: "100" },
+                      { type: "integer", value: "100" },
+                      { type: "null" },
+                      { type: "null" },
+                      { type: "integer", value: "0" }
+                    ]
+                  ]
+                }
+              }
+            }
+          ]
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ results: [{ type: "ok", response: { type: "execute", result: { rows: [[{ type: "integer", value: "42" }]] } } }] }), { status: 200 });
+  };
+
+  const loginRes = await onRequestPost({
+    env,
+    fetchImpl: mockFetch,
+    request: new Request("https://example.pages.dev/api/turso", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "login", username: "fpb", password: "adminpass123" })
+    })
+  });
+  assert.equal(loginRes.status, 200);
+  const loginJson = await loginRes.json();
+  assert.equal(loginJson.admin.role, "ADMIN");
+  assert.ok(loginJson.sessionToken);
+  assert.equal(JSON.stringify(loginJson).includes("test-server-secret-token"), false);
+
+  const queryRes = await onRequestPost({
+    env,
+    fetchImpl: mockFetch,
+    request: new Request("https://example.pages.dev/api/turso", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${loginJson.sessionToken}`
+      },
+      body: JSON.stringify({ requests: [{ type: "execute", stmt: { sql: "SELECT COUNT(*) FROM customers" } }] })
+    })
+  });
+  assert.equal(queryRes.status, 200);
 });

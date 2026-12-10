@@ -30,6 +30,8 @@ const appState = {
   pendingCsvCustomers: [],
   syncTimerId: null,
   isSyncing: false,
+  serverProxyAvailable: false,
+  useManualCredentials: false,
   map: null,
   mapLayer: null
 };
@@ -38,6 +40,9 @@ const els = {
   loginView: document.getElementById("login-view"),
   dashboardView: document.getElementById("dashboard-view"),
   loginForm: document.getElementById("login-form"),
+  serverAutoBanner: document.getElementById("server-auto-banner"),
+  manualSqlSection: document.getElementById("manual-sql-section"),
+  toggleManualSql: document.getElementById("toggle-manual-sql"),
   loginEndpoint: document.getElementById("login-endpoint"),
   loginToken: document.getElementById("login-token"),
   loginUsername: document.getElementById("login-username"),
@@ -967,8 +972,35 @@ function handleExportCsv() {
 }
 
 // Wire initial events
+function updateLoginModeUi() {
+  const autoMode = appState.serverProxyAvailable && !appState.useManualCredentials;
+  els.serverAutoBanner.classList.toggle("hidden", !appState.serverProxyAvailable);
+  els.manualSqlSection.classList.toggle("hidden", autoMode);
+  els.loginEndpoint.required = !autoMode;
+  els.loginToken.required = !autoMode;
+  els.toggleManualSql.textContent = appState.useManualCredentials
+    ? "Gunakan koneksi otomatis server"
+    : "Gunakan koneksi manual";
+}
+
 function initApp() {
   els.loginEndpoint.value = DEFAULT_TURSO_ENDPOINT_URL;
+
+  TursoClient.probeServerProxy().then((probe) => {
+    if (probe.serverConfigured) {
+      appState.serverProxyAvailable = true;
+      appState.useManualCredentials = false;
+      if (probe.endpointDisplay) {
+        els.loginEndpoint.value = probe.endpointDisplay;
+      }
+      updateLoginModeUi();
+    }
+  });
+
+  els.toggleManualSql.addEventListener("click", () => {
+    appState.useManualCredentials = !appState.useManualCredentials;
+    updateLoginModeUi();
+  });
 
   els.toggleTokenVis.addEventListener("click", () => {
     const isPwd = els.loginToken.type === "password";
@@ -989,13 +1021,22 @@ function initApp() {
     els.loginSubmitBtn.textContent = "Memverifikasi Admin & Menghubungkan Turso…";
 
     try {
-      const endpoint = els.loginEndpoint.value.trim();
-      const token = els.loginToken.value.trim();
       const username = els.loginUsername.value.trim();
       const password = els.loginPassword.value;
+      const autoMode = appState.serverProxyAvailable && !appState.useManualCredentials;
 
-      const client = new TursoClient(endpoint, token);
-      const admin = await client.verifyAdminLogin(username, password);
+      let client;
+      let admin;
+      let endpoint = els.loginEndpoint.value.trim();
+      if (autoMode) {
+        const res = await TursoClient.loginViaProxy(username, password);
+        client = res.client;
+        admin = res.admin;
+      } else {
+        const token = els.loginToken.value.trim();
+        client = new TursoClient(endpoint, token);
+        admin = await client.verifyAdminLogin(username, password);
+      }
 
       appState.client = client;
       appState.currentAdmin = admin;

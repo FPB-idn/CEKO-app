@@ -30,30 +30,37 @@
         </div>
 
         <form id="login-form" class="form-stack" autocomplete="off">
-          <div class="field-group">
-            <label for="login-endpoint">URL Database Turso (LibSQL / HTTPS)</label>
-            <input
-              id="login-endpoint"
-              type="text"
-              required
-              placeholder="libsql://ceko-cekto-fpb-1.aws-ap-southeast-1.turso.io"
-            />
+          <div id="server-auto-banner" class="notice-banner success hidden">
+            <strong>Koneksi Turso Otomatis Aktif:</strong> Database &amp; Auth Token sudah terpasang aman di server. Cukup isi <strong>Username &amp; Password Admin</strong>.
+            <button type="button" id="toggle-manual-sql" class="btn-link-inline">Gunakan koneksi manual</button>
           </div>
 
-          <div class="field-group">
-            <label for="login-token">Token Database Turso (Auth Token)</label>
-            <div class="input-with-btn">
+          <div id="manual-sql-section" class="form-stack">
+            <div class="field-group">
+              <label for="login-endpoint">URL Database Turso (LibSQL / HTTPS)</label>
               <input
-                id="login-token"
-                name="turso_db_token"
-                type="password"
+                id="login-endpoint"
+                type="text"
                 required
-                autocomplete="off"
-                data-lpignore="true"
-                data-1p-ignore="true"
-                placeholder="Tempel token JWT Turso (diawali eyJ...)"
+                placeholder="libsql://ceko-cekto-fpb-1.aws-ap-southeast-1.turso.io"
               />
-              <button type="button" id="toggle-token-vis" class="btn btn-ghost btn-sm">Lihat</button>
+            </div>
+
+            <div class="field-group">
+              <label for="login-token">Token Database Turso (Auth Token)</label>
+              <div class="input-with-btn">
+                <input
+                  id="login-token"
+                  name="turso_db_token"
+                  type="password"
+                  required
+                  autocomplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  placeholder="Tempel token JWT Turso (diawali eyJ...)"
+                />
+                <button type="button" id="toggle-token-vis" class="btn btn-ghost btn-sm">Lihat</button>
+              </div>
             </div>
           </div>
 
