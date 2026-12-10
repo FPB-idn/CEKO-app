@@ -1,5 +1,5 @@
 {
-  "name": "TOPCER v2.1",
+  "name": "TOPCER v2.3",
   "description": "Peta dan database TO P2TL ULP CICURUG — aplikasi pemetaan geotagging, foto lokasi, pemeriksaan DLPD, dan manajemen akun terpisah.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

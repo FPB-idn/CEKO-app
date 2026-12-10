@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.pelangganmap.vqtrmn"
     minSdk = 24
     targetSdk = 36
-    versionCode = 4
-    versionName = "2.2.20261208"
+    versionCode = 5
+    versionName = "2.3.20261209"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

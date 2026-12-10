@@ -1719,8 +1719,72 @@ class OnlineSqlRepository {
         fun longOrZero(index: Int): Long = stringOrNull(index)?.toLongOrNull() ?: 0L
     }
 
+    data class KeysetRangePartition(
+        val startInclusive: String?,
+        val endExclusive: String?
+    )
+
+    private data class ColumnMigrationSpec(
+        val table: String,
+        val column: String,
+        val alterSql: String
+    )
+
     companion object {
         const val SQL_DUMP_FILE_NAME = "topcer_p2tl_database.sql"
+
+        private val EXPECTED_COLUMN_MIGRATIONS = listOf(
+            ColumnMigrationSpec("users", "password_hash", "ALTER TABLE users ADD COLUMN password_hash TEXT DEFAULT '';"),
+            ColumnMigrationSpec("users", "latitude", "ALTER TABLE users ADD COLUMN latitude REAL;"),
+            ColumnMigrationSpec("users", "longitude", "ALTER TABLE users ADD COLUMN longitude REAL;"),
+            ColumnMigrationSpec("users", "location_updated_at_ms", "ALTER TABLE users ADD COLUMN location_updated_at_ms INTEGER NOT NULL DEFAULT 0;"),
+            ColumnMigrationSpec("customers", "inspection_status", "ALTER TABLE customers ADD COLUMN inspection_status TEXT DEFAULT '';"),
+            ColumnMigrationSpec("customers", "inspection_reason", "ALTER TABLE customers ADD COLUMN inspection_reason TEXT DEFAULT '';"),
+            ColumnMigrationSpec("customers", "inspected_by", "ALTER TABLE customers ADD COLUMN inspected_by TEXT DEFAULT '';"),
+            ColumnMigrationSpec("customers", "inspected_at_ms", "ALTER TABLE customers ADD COLUMN inspected_at_ms INTEGER NOT NULL DEFAULT 0;"),
+            ColumnMigrationSpec("customers", "inspection_photo_url", "ALTER TABLE customers ADD COLUMN inspection_photo_url TEXT DEFAULT '';"),
+            ColumnMigrationSpec("customers", "inspection_photo_timestamp_ms", "ALTER TABLE customers ADD COLUMN inspection_photo_timestamp_ms INTEGER NOT NULL DEFAULT 0;"),
+            ColumnMigrationSpec("customers", "inspection_photo_lat", "ALTER TABLE customers ADD COLUMN inspection_photo_lat REAL;"),
+            ColumnMigrationSpec("customers", "inspection_photo_lng", "ALTER TABLE customers ADD COLUMN inspection_photo_lng REAL;"),
+            ColumnMigrationSpec("customers", "gps_corrected", "ALTER TABLE customers ADD COLUMN gps_corrected INTEGER NOT NULL DEFAULT 0;"),
+            ColumnMigrationSpec("customers", "tanggal_upload_to", "ALTER TABLE customers ADD COLUMN tanggal_upload_to TEXT DEFAULT '';"),
+            ColumnMigrationSpec("customers", "terakhir_diperiksa_epm", "ALTER TABLE customers ADD COLUMN terakhir_diperiksa_epm TEXT DEFAULT '';"),
+            ColumnMigrationSpec("chat_messages", "reply_to_message_id", "ALTER TABLE chat_messages ADD COLUMN reply_to_message_id TEXT DEFAULT '';"),
+            ColumnMigrationSpec("chat_messages", "reply_to_sender_name", "ALTER TABLE chat_messages ADD COLUMN reply_to_sender_name TEXT DEFAULT '';"),
+            ColumnMigrationSpec("chat_messages", "reply_to_sender_username", "ALTER TABLE chat_messages ADD COLUMN reply_to_sender_username TEXT DEFAULT '';"),
+            ColumnMigrationSpec("chat_messages", "reply_to_text", "ALTER TABLE chat_messages ADD COLUMN reply_to_text TEXT DEFAULT '';"),
+            ColumnMigrationSpec("chat_messages", "mentioned_usernames", "ALTER TABLE chat_messages ADD COLUMN mentioned_usernames TEXT DEFAULT '';"),
+            ColumnMigrationSpec("chat_messages", "image_url", "ALTER TABLE chat_messages ADD COLUMN image_url TEXT DEFAULT '';"),
+            ColumnMigrationSpec("chat_messages", "file_name", "ALTER TABLE chat_messages ADD COLUMN file_name TEXT DEFAULT '';"),
+            ColumnMigrationSpec("chat_messages", "file_mime_type", "ALTER TABLE chat_messages ADD COLUMN file_mime_type TEXT DEFAULT '';"),
+            ColumnMigrationSpec("chat_messages", "file_size_bytes", "ALTER TABLE chat_messages ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0;"),
+            ColumnMigrationSpec("chat_messages", "file_data_url", "ALTER TABLE chat_messages ADD COLUMN file_data_url TEXT DEFAULT '';")
+        )
+
+        fun findMissingMigrationStatements(existingByTable: Map<String, Set<String>>): List<String> {
+            return EXPECTED_COLUMN_MIGRATIONS.mapNotNull { spec ->
+                val cols = existingByTable[spec.table]
+                if (cols == null || cols.isEmpty() || spec.column.lowercase(Locale.US) !in cols) {
+                    spec.alterSql
+                } else {
+                    null
+                }
+            }
+        }
+
+        fun buildKeysetRangePartitions(boundaries: List<String>): List<KeysetRangePartition> {
+            val clean = boundaries.filter { it.isNotEmpty() }.distinct().sorted()
+            if (clean.size < 2) {
+                return listOf(KeysetRangePartition(startInclusive = null, endExclusive = null))
+            }
+            val ranges = ArrayList<KeysetRangePartition>(clean.size)
+            ranges.add(KeysetRangePartition(startInclusive = null, endExclusive = clean[1]))
+            for (i in 1 until clean.lastIndex) {
+                ranges.add(KeysetRangePartition(startInclusive = clean[i], endExclusive = clean[i + 1]))
+            }
+            ranges.add(KeysetRangePartition(startInclusive = clean.last(), endExclusive = null))
+            return ranges
+        }
 
         val CREATE_ADMINS_TABLE_SQL = """
             CREATE TABLE IF NOT EXISTS admins (

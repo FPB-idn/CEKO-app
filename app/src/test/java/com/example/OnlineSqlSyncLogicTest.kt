@@ -340,4 +340,59 @@ class OnlineSqlSyncLogicTest {
         assertEquals(com.example.data.local.PendingMutationType.UPSERT, afterReinsert.first().type)
         assertEquals("Awal", afterReinsert.first().customer?.name)
     }
+
+    @Test
+    fun `formatShortAppVersion extracts major minor version consistently for app title`() {
+        assertEquals("2.1", com.example.ui.CustomerUiState.formatShortAppVersion("2.1.20261202"))
+        assertEquals("2.2", com.example.ui.CustomerUiState.formatShortAppVersion("2.2.20261208"))
+        assertEquals("2.3", com.example.ui.CustomerUiState.formatShortAppVersion("v2.3.20261209"))
+        assertEquals("3.0", com.example.ui.CustomerUiState.formatShortAppVersion("3.0"))
+    }
+
+    @Test
+    fun `schema migration detector emits zero statements when all columns exist and targets only missing ones`() {
+        val allUsers = setOf("uid", "email", "full_name", "username", "password_hash", "latitude", "longitude", "location_updated_at_ms")
+        val allCustomers = setOf(
+            "id", "inspection_status", "inspection_reason", "inspected_by", "inspected_at_ms",
+            "inspection_photo_url", "inspection_photo_timestamp_ms", "inspection_photo_lat",
+            "inspection_photo_lng", "gps_corrected", "tanggal_upload_to", "terakhir_diperiksa_epm"
+        )
+        val allChat = setOf(
+            "id", "reply_to_message_id", "reply_to_sender_name", "reply_to_sender_username",
+            "reply_to_text", "mentioned_usernames", "image_url", "file_name",
+            "file_mime_type", "file_size_bytes", "file_data_url"
+        )
+
+        val noneMissing = com.example.data.sql.OnlineSqlRepository.findMissingMigrationStatements(
+            mapOf("users" to allUsers, "customers" to allCustomers, "chat_messages" to allChat)
+        )
+        assertTrue(noneMissing.isEmpty())
+
+        val partialMissing = com.example.data.sql.OnlineSqlRepository.findMissingMigrationStatements(
+            mapOf(
+                "users" to allUsers,
+                "customers" to (allCustomers - setOf("tanggal_upload_to", "terakhir_diperiksa_epm")),
+                "chat_messages" to allChat
+            )
+        )
+        assertEquals(2, partialMissing.size)
+        assertTrue(partialMissing.any { it.contains("tanggal_upload_to") })
+        assertTrue(partialMissing.any { it.contains("terakhir_diperiksa_epm") })
+    }
+
+    @Test
+    fun `buildKeysetRangePartitions creates gapless covering intervals from boundaries`() {
+        val partitions = com.example.data.sql.OnlineSqlRepository.buildKeysetRangePartitions(
+            listOf("id_0001", "id_2501", "id_5001", "id_7501")
+        )
+        assertEquals(4, partitions.size)
+        assertEquals(null, partitions[0].startInclusive)
+        assertEquals("id_2501", partitions[0].endExclusive)
+        assertEquals("id_2501", partitions[1].startInclusive)
+        assertEquals("id_5001", partitions[1].endExclusive)
+        assertEquals("id_5001", partitions[2].startInclusive)
+        assertEquals("id_7501", partitions[2].endExclusive)
+        assertEquals("id_7501", partitions[3].startInclusive)
+        assertEquals(null, partitions[3].endExclusive)
+    }
 }

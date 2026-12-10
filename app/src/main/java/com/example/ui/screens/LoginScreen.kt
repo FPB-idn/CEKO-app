@@ -45,6 +45,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.OnlineSqlConfig
+import com.example.ui.CustomerUiState
 import com.example.ui.SyncUiState
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
@@ -87,6 +89,7 @@ fun LoginScreen(
     syncedCustomersCount: Int,
     syncedUsersCount: Int,
     syncProgressMessage: String,
+    syncProgressFraction: Float? = null,
     onRetryConnectivity: () -> Unit,
     onLogin: (username: String, password: String, rememberMe: Boolean) -> Unit,
     onBootstrapFirstAdmin: (fullName: String, username: String, password: String) -> Unit,
@@ -138,7 +141,7 @@ fun LoginScreen(
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.ic_ceko_logo),
-                    contentDescription = "Logo TOPCER v2.1",
+                    contentDescription = "Logo ${CustomerUiState.appTitleWithVersion}",
                     modifier = Modifier
                         .size(56.dp)
                         .clip(RoundedCornerShape(14.dp))
@@ -146,7 +149,7 @@ fun LoginScreen(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = "TOPCER v2.1",
+                        text = CustomerUiState.appTitleWithVersion,
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground
                     )
@@ -215,7 +218,7 @@ fun LoginScreen(
 
                     Image(
                         painter = painterResource(id = R.drawable.img_gsheet_map_hero),
-                        contentDescription = "Ilustrasi peta dan database pelanggan TOPCER v2.1",
+                        contentDescription = "Ilustrasi peta dan database pelanggan ${CustomerUiState.appTitleWithVersion}",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -229,22 +232,30 @@ fun LoginScreen(
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = syncProgressMessage.ifBlank {
-                                        "Menyinkronkan database TO & akun secara otomatis…"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = syncProgressMessage.ifBlank {
+                                            "Menyinkronkan database TO & akun secara otomatis…"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                if (syncProgressFraction != null) {
+                                    LinearProgressIndicator(
+                                        progress = { syncProgressFraction },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
                             }
                         }
                     } else if (isOnline && syncState is SyncUiState.Error) {

@@ -27,6 +27,9 @@ class CustomerDatabaseFileStore(context: Context) {
 
     val databaseFile: File = File(appContext.filesDir, CUSTOMER_DB_FILE_NAME)
 
+    fun hasPopulatedLocalDatabase(): Boolean =
+        databaseFile.exists() && databaseFile.length() > 0L && fileHasDataRows(databaseFile)
+
     fun ensureDatabaseFileExistsSync() {
         if (databaseFile.exists() && databaseFile.length() > 0L && fileHasDataRows(databaseFile)) {
             return

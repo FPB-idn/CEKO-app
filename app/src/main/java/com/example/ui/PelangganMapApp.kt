@@ -167,6 +167,7 @@ fun PelangganMapApp(
             syncedCustomersCount = uiState.allCustomers.size,
             syncedUsersCount = uiState.users.size,
             syncProgressMessage = uiState.datasetLoadProgress,
+            syncProgressFraction = uiState.datasetLoadFraction,
             onRetryConnectivity = { viewModel.recheckNetworkConnection() },
             onLogin = viewModel::loginWithUsernameAndPassword,
             onBootstrapFirstAdmin = viewModel::bootstrapFirstAdmin
@@ -370,14 +371,14 @@ private fun AuthenticatedPelangganShell(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = currentBarTitle,
+                                    text = "${CustomerUiState.appTitleWithVersion} • $currentBarTitle",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "TOPCER v${BuildConfig.VERSION_NAME} • Kode ${BuildConfig.VERSION_CODE}",
+                                    text = "Versi ${BuildConfig.VERSION_NAME} • Kode ${BuildConfig.VERSION_CODE}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1
@@ -1156,7 +1157,7 @@ private fun OfflineNetworkBlockerScreen(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "TOPCER v2.1 adalah aplikasi online penuh. Hubungkan perangkat ke Wi-Fi atau data seluler untuk mengakses peta, chat, serta Database Online & SQL.",
+                    text = "${CustomerUiState.appTitleWithVersion} adalah aplikasi online penuh. Hubungkan perangkat ke Wi-Fi atau data seluler untuk mengakses peta, chat, serta Database Online & SQL.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

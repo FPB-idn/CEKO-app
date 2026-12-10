@@ -495,7 +495,7 @@ fun AdminMenuScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Dasbor Admin • TOPCER v2.1",
+                            text = "Dasbor Admin • ${CustomerUiState.appTitleWithVersion}",
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(
