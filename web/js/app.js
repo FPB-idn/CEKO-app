@@ -465,10 +465,32 @@ function renderMap() {
   const L = globalThis.L;
   if (!appState.map) {
     appState.map = L.map(els.mapContainer).setView([-6.78, 106.78], 12);
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 19,
-      attribution: "&copy; OpenStreetMap"
-    }).addTo(appState.map);
+    const googleStreets = L.tileLayer("https://mt{s}.google.com/vt/lyrs=m&hl=id&x={x}&y={y}&z={z}", {
+      subdomains: ["0", "1", "2", "3"],
+      maxZoom: 20,
+      attribution: "&copy; Google Maps"
+    });
+    const googleHybrid = L.tileLayer("https://mt{s}.google.com/vt/lyrs=y&hl=id&x={x}&y={y}&z={z}", {
+      subdomains: ["0", "1", "2", "3"],
+      maxZoom: 20,
+      attribution: "&copy; Google Maps Satellite"
+    });
+    const cartoVoyager = L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+      subdomains: "abcd",
+      maxZoom: 20,
+      attribution: "&copy; OpenStreetMap &copy; CARTO"
+    });
+
+    googleStreets.addTo(appState.map);
+    L.control.layers(
+      {
+        "Google Maps (Jalan)": googleStreets,
+        "Google Satelit (Hybrid)": googleHybrid,
+        "Peta Ringan (Carto)": cartoVoyager
+      },
+      {},
+      { position: "topright" }
+    ).addTo(appState.map);
     appState.mapLayer = L.layerGroup().addTo(appState.map);
   }
   setTimeout(() => appState.map?.invalidateSize(), 50);
