@@ -1,4 +1,4 @@
-name: Deploy TOPCER Web Admin to GitHub Pages
+name: Verify TOPCER Web Admin
 
 on:
   push:
@@ -12,19 +12,14 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages-web-topcer
+  group: verify-web-topcer
   cancel-in-progress: true
 
 jobs:
-  test-and-deploy:
+  verify-web:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,17 +29,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run Web Admin unit tests
-        run: node --test web/tests/webPortal.test.mjs
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload Web Admin static artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: web
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Validate Web JavaScript syntax and unit tests
+        run: |
+          node --check web/js/cryptoUtils.js
+          node --check web/js/csvUtils.js
+          node --check web/js/tursoClient.js
+          node --check web/js/app.js
+          node --test web/tests/webPortal.test.mjs
