@@ -254,10 +254,19 @@ export function buildUpsertCustomerStatement(customer, monotonicServerTimestamp 
   };
 }
 
+export function sanitizeTursoToken(rawToken) {
+  let clean = String(rawToken || "").trim().replace(/^["']+|["']+$/g, "").trim();
+  if (/^ONLINE_SQL_AUTH_TOKEN\s*=/i.test(clean)) {
+    clean = clean.replace(/^ONLINE_SQL_AUTH_TOKEN\s*=\s*/i, "").trim();
+  }
+  clean = clean.replace(/^Bearer\s*:?\s+/i, "").trim();
+  return clean.replace(/^["']+|["']+$/g, "").trim();
+}
+
 export class TursoClient {
   constructor(endpointUrl, authToken, fetchImpl = null) {
     this.endpointUrl = normalizePipelineUrl(endpointUrl);
-    this.authToken = String(authToken || "").trim();
+    this.authToken = sanitizeTursoToken(authToken);
     this.fetchImpl = fetchImpl
       ? (url, init) => fetchImpl(url, init)
       : (url, init) => globalThis.fetch(url, init);
@@ -269,6 +278,11 @@ export class TursoClient {
     }
     if (!this.authToken) {
       throw new Error("Token Database Turso wajib diisi.");
+    }
+    if (this.authToken.includes(":")) {
+      throw new Error(
+        "Format Token Database Turso tidak valid (terdapat karakter ':'). Masukkan JWT Database Token Turso asli (diawali 'eyJ...'), bukan prefix 'Bearer:' atau format key:secret."
+      );
     }
 
     const requests = statements.map((st) => ({
@@ -290,6 +304,11 @@ export class TursoClient {
       const errBody = await response.text().catch(() => "");
       if (response.status === 401 || response.status === 403) {
         throw new Error("Token Database Turso ditolak (401/403). Periksa ulang Auth Token.");
+      }
+      if (response.status === 400 && /JWT error|Base64 error/i.test(errBody)) {
+        throw new Error(
+          "Token Database Turso tidak valid (JWT/Base64 salah). Pastikan Anda menempelkan Token Database Turso lengkap yang diawali 'eyJ...', bukan password atau API key lain."
+        );
       }
       throw new Error(`SQL Online HTTP ${response.status}: ${errBody.slice(0, 180)}`);
     }

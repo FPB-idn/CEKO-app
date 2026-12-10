@@ -8,7 +8,8 @@ import {
   buildKeysetRangePartitions,
   buildUpsertCustomerStatement,
   normalizePipelineUrl,
-  sanitizeExternalUrl
+  sanitizeExternalUrl,
+  sanitizeTursoToken
 } from "../js/tursoClient.js";
 
 test("hashPassword produces Android-compatible v1 PBKDF2WithHmacSHA256 hash and verifies", async () => {
@@ -174,4 +175,16 @@ test("TursoClient invokes fetch without TursoClient as this binding", async () =
   );
   await client.executePipeline([{ sql: "SELECT 1" }]);
   assert.equal(observedThis, undefined);
+});
+
+test("sanitizeTursoToken strips quotes, ONLINE_SQL_AUTH_TOKEN=, and Bearer prefix", async () => {
+  assert.equal(sanitizeTursoToken('  "Bearer eyJhbGciOiJFZERTQSJ9.abc.def"  '), "eyJhbGciOiJFZERTQSJ9.abc.def");
+  assert.equal(sanitizeTursoToken("Bearer: eyJhbGciOiJFZERTQSJ9.abc.def"), "eyJhbGciOiJFZERTQSJ9.abc.def");
+  assert.equal(sanitizeTursoToken("ONLINE_SQL_AUTH_TOKEN=eyJhbGciOiJFZERTQSJ9.abc.def"), "eyJhbGciOiJFZERTQSJ9.abc.def");
+
+  const badClient = new TursoClient(
+    "libsql://ceko-cekto-fpb-1.aws-ap-southeast-1.turso.io",
+    "prefix:invalidtoken"
+  );
+  await assert.rejects(() => badClient.executePipeline([{ sql: "SELECT 1" }]), /Format Token Database Turso tidak valid/);
 });
