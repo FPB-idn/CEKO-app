@@ -33,14 +33,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.outlined.AdminPanelSettings
+import androidx.compose.material.icons.outlined.Calculate
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.Calculate
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.HourglassTop
@@ -60,6 +63,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -117,6 +121,7 @@ import com.example.ui.navigation.AppRoute
 import com.example.ui.screens.AdminMenuScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DaftarPelangganScreen
+import com.example.ui.screens.KwhDeviationCalculatorScreen
 import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.PengaturanSheetScreen
 import com.example.ui.screens.PetaPelangganScreen
@@ -264,7 +269,17 @@ private fun AuthenticatedPelangganShell(
         viewModel.updateOwnProfilePhoto(uri)
     }
 
-    val navItems = remember(uiState.isAdmin) {
+    val kwhNavItem = remember {
+        NavItem(
+            route = AppRoute.KwhDeviation,
+            label = "Error kWh",
+            selectedIcon = Icons.Rounded.Calculate,
+            unselectedIcon = Icons.Outlined.Calculate,
+            testTag = "nav_tab_kwh_deviation"
+        )
+    }
+
+    val navItems = remember(uiState.isAdmin, kwhNavItem) {
         buildList {
             add(
                 NavItem(
@@ -312,8 +327,14 @@ private fun AuthenticatedPelangganShell(
                         testTag = "nav_tab_admin"
                     )
                 )
+            } else {
+                add(kwhNavItem)
             }
         }
+    }
+
+    val railItems = remember(navItems, uiState.isAdmin, kwhNavItem) {
+        if (uiState.isAdmin) navItems + kwhNavItem else navItems
     }
 
     fun navigateTopLevel(route: AppRoute) {
@@ -340,11 +361,13 @@ private fun AuthenticatedPelangganShell(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 600.dp
+        val isOnKwhCalculator = currentDestination?.hasRoute(AppRoute.KwhDeviation::class) == true
         val currentBarTitle = when {
             currentDestination?.hasRoute(AppRoute.Customers::class) == true -> "Data TO P2TL"
             currentDestination?.hasRoute(AppRoute.Chat::class) == true -> "Chat Tim P2TL"
             currentDestination?.hasRoute(AppRoute.Database::class) == true -> "Database SQL"
             currentDestination?.hasRoute(AppRoute.Admin::class) == true -> "Dasbor Admin"
+            isOnKwhCalculator -> "Error kWh Meter"
             else -> "Peta Pelanggan"
         }
 
@@ -365,10 +388,23 @@ private fun AuthenticatedPelangganShell(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(54.dp)
-                                .padding(horizontal = 16.dp),
+                                .padding(horizontal = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
+                            if (isOnKwhCalculator) {
+                                IconButton(
+                                    onClick = { navController.popBackStack() },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("topbar_back_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "Kembali"
+                                    )
+                                }
+                            }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "${CustomerUiState.appTitleWithVersion} • $currentBarTitle",
@@ -383,6 +419,41 @@ private fun AuthenticatedPelangganShell(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1
                                 )
+                            }
+                            if (!isOnKwhCalculator) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                                    ),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { navigateTopLevel(AppRoute.KwhDeviation) }
+                                        .testTag("topbar_kwh_calculator_button")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Calculate,
+                                            contentDescription = "Hitung Deviasi Error kWh Meter",
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Error kWh",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
                             }
                             if (uiState.availableAppUpdate != null) {
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -481,7 +552,7 @@ private fun AuthenticatedPelangganShell(
                     NavigationRail(
                         containerColor = MaterialTheme.colorScheme.surface
                     ) {
-                        navItems.forEach { item ->
+                        railItems.forEach { item ->
                             val selected = currentDestination?.hasRoute(item.route::class) == true
                             NavigationRailItem(
                                 selected = selected,
@@ -594,6 +665,16 @@ private fun AuthenticatedPelangganShell(
                             onRefreshChat = viewModel::refreshChatNow,
                             onOpenCustomerDetail = { customer -> detailCustomer = customer },
                             onChatVisibilityChange = viewModel::setChatScreenActive
+                        )
+                    }
+
+                    composable<AppRoute.KwhDeviation> {
+                        KwhDeviationCalculatorScreen(
+                            onShowMessage = { msg ->
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar(msg)
+                                }
+                            }
                         )
                     }
 

@@ -5,6 +5,9 @@
     <string name="nav_customers">Data TO</string>
     <string name="nav_chat">Chat</string>
     <string name="nav_database">Database</string>
+    <string name="nav_kwh_deviation">Error kWh</string>
+    <string name="kwh_calc_title">Hitung Deviasi Error kWh Meter</string>
+    <string name="kwh_calc_subtitle">Pulsa/piringan vs V, I, cos φ (1 &amp; 3 fasa) serta pembanding kWh</string>
     <string name="app_footer_credit">P2TL_CICURUG @2026</string>
     <string name="search_customers_hint">Cari nama, alamat, nomor HP…</string>
     <string name="category_all">Semua</string>

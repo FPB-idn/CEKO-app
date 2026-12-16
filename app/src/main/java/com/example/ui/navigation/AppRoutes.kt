@@ -18,4 +18,7 @@ sealed interface AppRoute {
 
     @Serializable
     data object Admin : AppRoute
+
+    @Serializable
+    data object KwhDeviation : AppRoute
 }

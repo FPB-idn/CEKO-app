@@ -9,6 +9,12 @@ import {
   formatTodayUploadDate,
   parseCustomersCsv
 } from "./csvUtils.js";
+import {
+  calculateKwhComparison,
+  calculatePulseDeviation,
+  formatDeviationSummary,
+  parseLocaleNumber
+} from "./kwhDeviation.js";
 
 const PAGE_SIZE = 50;
 const AUTO_SYNC_INTERVAL_MS = 15_000;
@@ -1124,6 +1130,208 @@ function initApp() {
     els.csvFileInput.value = "";
     els.csvPreviewBox.classList.add("hidden");
   });
+
+  setupWebKwhCalculator();
+}
+
+function setupWebKwhCalculator() {
+  const byId = (id) => document.getElementById(id);
+  const methodEl = byId("kwh-method");
+  const phaseEl = byId("kwh-phase-mode");
+  const phaseWrapEl = byId("kwh-phase-wrap");
+  const classEl = byId("kwh-class");
+  const pulseSecEl = byId("kwh-pulse-section");
+  const compareSecEl = byId("kwh-compare-section");
+  const fields1pEl = byId("kwh-1p-fields");
+  const fields3pRstEl = byId("kwh-3p-rst-fields");
+  const fields3pBalEl = byId("kwh-3p-bal-fields");
+  const useCtEl = byId("kwh-use-ct");
+  const ctFieldsEl = byId("kwh-ct-fields");
+  const bannerEl = byId("kwh-result-banner");
+  const copyBtn = byId("kwh-btn-copy");
+  const resetBtn = byId("kwh-btn-reset");
+  if (!methodEl || !bannerEl) return;
+
+  let lastOkResult = null;
+
+  const updateVisibilityAndCompute = () => {
+    const method = methodEl.value;
+    const phase = phaseEl.value;
+    const isPulse = method === "PULSE";
+
+    pulseSecEl.classList.toggle("hidden", !isPulse);
+    phaseWrapEl.classList.toggle("hidden", !isPulse);
+    compareSecEl.classList.toggle("hidden", isPulse);
+    fields1pEl.classList.toggle("hidden", phase !== "1P");
+    fields3pRstEl.classList.toggle("hidden", phase !== "3P_RST");
+    fields3pBalEl.classList.toggle("hidden", phase !== "3P_BAL");
+    ctFieldsEl.classList.toggle("hidden", !useCtEl.checked);
+
+    const tolerance = parseLocaleNumber(classEl.value) ?? 1.0;
+
+    if (isPulse) {
+      const cosPhi = parseLocaleNumber(byId("kwh-cosphi").value);
+      const meterConstant = parseLocaleNumber(byId("kwh-const").value);
+      const pulses = parseLocaleNumber(byId("kwh-pulses").value);
+      const seconds = parseLocaleNumber(byId("kwh-seconds").value);
+
+      const hasPhaseInputs =
+        phase === "1P"
+          ? parseLocaleNumber(byId("kwh-v1").value) !== null &&
+            parseLocaleNumber(byId("kwh-i1").value) !== null
+          : phase === "3P_RST"
+            ? parseLocaleNumber(byId("kwh-vr").value) !== null &&
+              parseLocaleNumber(byId("kwh-vs").value) !== null &&
+              parseLocaleNumber(byId("kwh-vt").value) !== null &&
+              (parseLocaleNumber(byId("kwh-ir").value) !== null ||
+                parseLocaleNumber(byId("kwh-is").value) !== null ||
+                parseLocaleNumber(byId("kwh-it").value) !== null)
+            : parseLocaleNumber(byId("kwh-vll").value) !== null &&
+              parseLocaleNumber(byId("kwh-ibal").value) !== null;
+
+      if (!hasPhaseInputs || seconds === null || pulses === null || meterConstant === null || cosPhi === null) {
+        lastOkResult = null;
+        bannerEl.className = "notice-banner info";
+        bannerEl.textContent = "Lengkapi arus beban (I) dan waktu ukur (t) untuk melihat % deviasi error kWh meter.";
+        return;
+      }
+
+      const res = calculatePulseDeviation({
+        phaseMode: phase,
+        v1: parseLocaleNumber(byId("kwh-v1").value) ?? 0,
+        i1: parseLocaleNumber(byId("kwh-i1").value) ?? 0,
+        vr: parseLocaleNumber(byId("kwh-vr").value) ?? 0,
+        ir: parseLocaleNumber(byId("kwh-ir").value) ?? 0,
+        vs: parseLocaleNumber(byId("kwh-vs").value) ?? 0,
+        is: parseLocaleNumber(byId("kwh-is").value) ?? 0,
+        vt: parseLocaleNumber(byId("kwh-vt").value) ?? 0,
+        it: parseLocaleNumber(byId("kwh-it").value) ?? 0,
+        vll: parseLocaleNumber(byId("kwh-vll").value) ?? 0,
+        iBal: parseLocaleNumber(byId("kwh-ibal").value) ?? 0,
+        cosPhi,
+        meterConstant,
+        pulses,
+        seconds,
+        useCtPt: useCtEl.checked,
+        clampOnPrimary: true,
+        ctPrimary: parseLocaleNumber(byId("kwh-ctp").value) ?? 0,
+        ctSecondary: parseLocaleNumber(byId("kwh-cts").value) ?? 0,
+        ptPrimary: parseLocaleNumber(byId("kwh-ptp").value) ?? 1,
+        ptSecondary: parseLocaleNumber(byId("kwh-pts").value) ?? 1,
+        tolerance
+      });
+
+      renderBanner(res);
+    } else {
+      const kwhMeter = parseLocaleNumber(byId("kwh-meter-val").value);
+      const kwhReference = parseLocaleNumber(byId("kwh-ref-val").value);
+      if (kwhMeter === null || kwhReference === null) {
+        lastOkResult = null;
+        bannerEl.className = "notice-banner info";
+        bannerEl.textContent = "Masukkan kWh meter target dan kWh alat uji pembanding untuk melihat % deviasi.";
+        return;
+      }
+      renderBanner(calculateKwhComparison({ kwhMeter, kwhReference, tolerance }));
+    }
+  };
+
+  const renderBanner = (res) => {
+    if (res.status !== "ok") {
+      lastOkResult = null;
+      bannerEl.className = "notice-banner error";
+      bannerEl.textContent = res.message;
+      return;
+    }
+    lastOkResult = res;
+    const sign = res.deviationPercent > 0.0001 ? "+" : "";
+    const bannerKind = res.verdict.code === "NORMAL" ? "success" : "error";
+    bannerEl.className = `notice-banner ${bannerKind}`;
+    bannerEl.textContent = "";
+    const titleStrong = el("strong", {
+      text: `Deviasi: ${sign}${res.deviationPercent.toFixed(2)}% • ${res.verdict.title}`
+    });
+    const detailText =
+      res.method === "PULSE"
+        ? ` | P_meter = ${res.meterPowerKw.toFixed(3)} kW vs P_ukur = ${res.referencePowerKw.toFixed(3)} kW`
+        : ` | Meter = ${res.kwhMeter.toFixed(3)} kWh vs Standar = ${res.kwhReference.toFixed(3)} kWh`;
+    const factorText = res.correctionFactor !== null ? ` | Faktor Koreksi: ${res.correctionFactor.toFixed(4)}x` : "";
+    bannerEl.appendChild(titleStrong);
+    bannerEl.appendChild(document.createTextNode(detailText + factorText));
+  };
+
+  const inputIds = [
+    "kwh-method",
+    "kwh-phase-mode",
+    "kwh-class",
+    "kwh-v1",
+    "kwh-i1",
+    "kwh-vr",
+    "kwh-vs",
+    "kwh-vt",
+    "kwh-ir",
+    "kwh-is",
+    "kwh-it",
+    "kwh-vll",
+    "kwh-ibal",
+    "kwh-cosphi",
+    "kwh-const",
+    "kwh-pulses",
+    "kwh-seconds",
+    "kwh-use-ct",
+    "kwh-ctp",
+    "kwh-cts",
+    "kwh-ptp",
+    "kwh-pts",
+    "kwh-meter-val",
+    "kwh-ref-val"
+  ];
+  for (const id of inputIds) {
+    const node = byId(id);
+    if (!node) continue;
+    node.addEventListener("input", updateVisibilityAndCompute);
+    node.addEventListener("change", updateVisibilityAndCompute);
+  }
+
+  copyBtn?.addEventListener("click", async () => {
+    if (!lastOkResult) {
+      showToast("Lengkapi perhitungan terlebih dahulu sebelum menyalin hasil.");
+      return;
+    }
+    const text = formatDeviationSummary(lastOkResult);
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Hasil deviasi error kWh disalin ke clipboard.");
+    } catch {
+      showToast(text);
+    }
+  });
+
+  resetBtn?.addEventListener("click", () => {
+    byId("kwh-v1").value = "220";
+    byId("kwh-i1").value = "";
+    byId("kwh-vr").value = "220";
+    byId("kwh-vs").value = "220";
+    byId("kwh-vt").value = "220";
+    byId("kwh-ir").value = "";
+    byId("kwh-is").value = "";
+    byId("kwh-it").value = "";
+    byId("kwh-vll").value = "380";
+    byId("kwh-ibal").value = "";
+    byId("kwh-cosphi").value = "0.85";
+    byId("kwh-const").value = "1600";
+    byId("kwh-pulses").value = "10";
+    byId("kwh-seconds").value = "";
+    byId("kwh-use-ct").checked = false;
+    byId("kwh-ctp").value = "100";
+    byId("kwh-cts").value = "5";
+    byId("kwh-ptp").value = "1";
+    byId("kwh-pts").value = "1";
+    byId("kwh-meter-val").value = "";
+    byId("kwh-ref-val").value = "";
+    updateVisibilityAndCompute();
+  });
+
+  updateVisibilityAndCompute();
 }
 
 initApp();

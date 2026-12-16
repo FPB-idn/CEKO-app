@@ -286,3 +286,32 @@ test("Cloudflare /api/turso hides server token, enforces Admin login, and protec
   });
   assert.equal(queryRes.status, 200);
 });
+
+test("calculatePulseDeviation and calculateKwhComparison match P2TL mobile formulas", async () => {
+  const { calculatePulseDeviation, calculateKwhComparison, formatDeviationSummary } = await import(
+    "../js/kwhDeviation.js"
+  );
+
+  // P_ukur = 220 * 10 * 0.85 / 1000 = 1.87 kW
+  // P_meter = 3600 * 10 / (1600 * 20) = 1.125 kW
+  const pulseRes = calculatePulseDeviation({
+    phaseMode: "1P",
+    v1: 220,
+    i1: 10,
+    cosPhi: 0.85,
+    meterConstant: 1600,
+    pulses: 10,
+    seconds: 20,
+    tolerance: 1.0
+  });
+  assert.equal(pulseRes.status, "ok");
+  assert.ok(Math.abs(pulseRes.referencePowerKw - 1.87) < 1e-4);
+  assert.ok(Math.abs(pulseRes.meterPowerKw - 1.125) < 1e-4);
+  assert.equal(pulseRes.verdict.code, "METER_SLOWER");
+
+  const cmpRes = calculateKwhComparison({ kwhMeter: 1.99, kwhReference: 2.0, tolerance: 1.0 });
+  assert.equal(cmpRes.status, "ok");
+  assert.equal(cmpRes.verdict.code, "NORMAL");
+  assert.match(formatDeviationSummary(cmpRes), /-0\.50%/);
+});
+
