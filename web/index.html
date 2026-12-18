@@ -360,11 +360,11 @@
               <div id="kwh-1p-fields" class="form-row-2">
                 <div class="field-group">
                   <label for="kwh-v1">Tegangan V (Volt)</label>
-                  <input id="kwh-v1" type="number" step="any" value="220" />
+                  <input id="kwh-v1" type="text" inputmode="decimal" value="220" />
                 </div>
                 <div class="field-group">
                   <label for="kwh-i1">Arus I (Ampere)</label>
-                  <input id="kwh-i1" type="number" step="any" placeholder="Contoh: 5.4" />
+                  <input id="kwh-i1" type="text" inputmode="decimal" placeholder="Contoh: 5.4" />
                 </div>
               </div>
 
@@ -372,29 +372,29 @@
                 <div class="form-row-3">
                   <div class="field-group">
                     <label for="kwh-vr">V_R (Volt)</label>
-                    <input id="kwh-vr" type="number" step="any" value="220" />
+                    <input id="kwh-vr" type="text" inputmode="decimal" value="220" />
                   </div>
                   <div class="field-group">
                     <label for="kwh-vs">V_S (Volt)</label>
-                    <input id="kwh-vs" type="number" step="any" value="220" />
+                    <input id="kwh-vs" type="text" inputmode="decimal" value="220" />
                   </div>
                   <div class="field-group">
                     <label for="kwh-vt">V_T (Volt)</label>
-                    <input id="kwh-vt" type="number" step="any" value="220" />
+                    <input id="kwh-vt" type="text" inputmode="decimal" value="220" />
                   </div>
                 </div>
                 <div class="form-row-3">
                   <div class="field-group">
                     <label for="kwh-ir">I_R (Ampere)</label>
-                    <input id="kwh-ir" type="number" step="any" placeholder="0.0" />
+                    <input id="kwh-ir" type="text" inputmode="decimal" placeholder="0.0" />
                   </div>
                   <div class="field-group">
                     <label for="kwh-is">I_S (Ampere)</label>
-                    <input id="kwh-is" type="number" step="any" placeholder="0.0" />
+                    <input id="kwh-is" type="text" inputmode="decimal" placeholder="0.0" />
                   </div>
                   <div class="field-group">
                     <label for="kwh-it">I_T (Ampere)</label>
-                    <input id="kwh-it" type="number" step="any" placeholder="0.0" />
+                    <input id="kwh-it" type="text" inputmode="decimal" placeholder="0.0" />
                   </div>
                 </div>
               </div>
@@ -402,30 +402,30 @@
               <div id="kwh-3p-bal-fields" class="form-row-2 hidden">
                 <div class="field-group">
                   <label for="kwh-vll">Tegangan L-L (Volt)</label>
-                  <input id="kwh-vll" type="number" step="any" value="380" />
+                  <input id="kwh-vll" type="text" inputmode="decimal" value="380" />
                 </div>
                 <div class="field-group">
                   <label for="kwh-ibal">Arus Rata-rata (Ampere)</label>
-                  <input id="kwh-ibal" type="number" step="any" placeholder="Contoh: 12.5" />
+                  <input id="kwh-ibal" type="text" inputmode="decimal" placeholder="Contoh: 12.5" />
                 </div>
               </div>
 
               <div class="form-row-4">
                 <div class="field-group">
                   <label for="kwh-cosphi">Faktor Daya (cos φ)</label>
-                  <input id="kwh-cosphi" type="number" step="0.01" min="0.01" max="1" value="0.85" />
+                  <input id="kwh-cosphi" type="text" inputmode="decimal" value="0.85" />
                 </div>
                 <div class="field-group">
                   <label for="kwh-const">Konstanta C (imp/kWh)</label>
-                  <input id="kwh-const" type="number" step="any" value="1600" />
+                  <input id="kwh-const" type="text" inputmode="decimal" value="1600" />
                 </div>
                 <div class="field-group">
                   <label for="kwh-pulses">Jumlah Kedipan (n)</label>
-                  <input id="kwh-pulses" type="number" step="any" value="10" />
+                  <input id="kwh-pulses" type="text" inputmode="decimal" value="10" />
                 </div>
                 <div class="field-group">
                   <label for="kwh-seconds">Waktu Ukur t (detik)</label>
-                  <input id="kwh-seconds" type="number" step="any" placeholder="Contoh: 18.4" />
+                  <input id="kwh-seconds" type="text" inputmode="decimal" placeholder="Contoh: 18.4" />
                 </div>
               </div>
 
@@ -437,19 +437,19 @@
               <div id="kwh-ct-fields" class="form-row-4 hidden">
                 <div class="field-group">
                   <label for="kwh-ctp">CT Primer (A)</label>
-                  <input id="kwh-ctp" type="number" step="any" value="100" />
+                  <input id="kwh-ctp" type="text" inputmode="decimal" value="100" />
                 </div>
                 <div class="field-group">
                   <label for="kwh-cts">CT Sekunder (A)</label>
-                  <input id="kwh-cts" type="number" step="any" value="5" />
+                  <input id="kwh-cts" type="text" inputmode="decimal" value="5" />
                 </div>
                 <div class="field-group">
                   <label for="kwh-ptp">PT Primer (V)</label>
-                  <input id="kwh-ptp" type="number" step="any" value="1" />
+                  <input id="kwh-ptp" type="text" inputmode="decimal" value="1" />
                 </div>
                 <div class="field-group">
                   <label for="kwh-pts">PT Sekunder (V)</label>
-                  <input id="kwh-pts" type="number" step="any" value="1" />
+                  <input id="kwh-pts" type="text" inputmode="decimal" value="1" />
                 </div>
               </div>
             </div>
@@ -457,11 +457,11 @@
             <div id="kwh-compare-section" class="form-row-2 hidden">
               <div class="field-group">
                 <label for="kwh-meter-val">kWh Meter Target</label>
-                <input id="kwh-meter-val" type="number" step="any" placeholder="Contoh: 1.85" />
+                <input id="kwh-meter-val" type="text" inputmode="decimal" placeholder="Contoh: 1.85" />
               </div>
               <div class="field-group">
                 <label for="kwh-ref-val">kWh Alat Uji Pembanding Standar</label>
-                <input id="kwh-ref-val" type="number" step="any" placeholder="Contoh: 2.00" />
+                <input id="kwh-ref-val" type="text" inputmode="decimal" placeholder="Contoh: 2.00" />
               </div>
             </div>
           </div>

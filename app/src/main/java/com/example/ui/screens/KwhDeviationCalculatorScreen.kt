@@ -65,11 +65,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -89,6 +91,7 @@ import com.example.util.MeterAccuracyClass
 import com.example.util.MeterPhaseMode
 import com.example.util.PulseDeviationInput
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -99,6 +102,9 @@ fun KwhDeviationCalculatorScreen(
 ) {
     @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
+    val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
 
     var methodName by rememberSaveable { mutableStateOf(CalculationMethod.PULSE_OR_DISK.name) }
     val selectedMethod = CalculationMethod.valueOf(methodName)
@@ -202,11 +208,14 @@ fun KwhDeviationCalculatorScreen(
 
     val calculationState by remember {
         derivedStateOf {
-            when (selectedMethod) {
+            val activeMethod = CalculationMethod.valueOf(methodName)
+            val activePhaseMode = MeterPhaseMode.valueOf(phaseModeName)
+            val activeAccuracyClass = MeterAccuracyClass.valueOf(accuracyClassName)
+            when (activeMethod) {
                 CalculationMethod.PULSE_OR_DISK -> {
                     KwhMeterDeviationCalculator.evaluatePulseMethod(
                         PulseDeviationInput(
-                            phaseMode = selectedPhaseMode,
+                            phaseMode = activePhaseMode,
                             voltage1 = KwhMeterDeviationCalculator.parseLocaleDouble(voltage1Text),
                             current1 = KwhMeterDeviationCalculator.parseLocaleDouble(current1Text),
                             voltageR = KwhMeterDeviationCalculator.parseLocaleDouble(voltageRText),
@@ -227,7 +236,7 @@ fun KwhDeviationCalculatorScreen(
                             ctSecondary = KwhMeterDeviationCalculator.parseLocaleDouble(ctSecondaryText),
                             ptPrimary = KwhMeterDeviationCalculator.parseLocaleDouble(ptPrimaryText),
                             ptSecondary = KwhMeterDeviationCalculator.parseLocaleDouble(ptSecondaryText),
-                            accuracyClass = selectedAccuracyClass
+                            accuracyClass = activeAccuracyClass
                         )
                     )
                 }
@@ -237,7 +246,7 @@ fun KwhDeviationCalculatorScreen(
                         KwhComparisonInput(
                             kwhMeter = KwhMeterDeviationCalculator.parseLocaleDouble(kwhMeterText),
                             kwhReference = KwhMeterDeviationCalculator.parseLocaleDouble(kwhReferenceText),
-                            accuracyClass = selectedAccuracyClass
+                            accuracyClass = activeAccuracyClass
                         )
                     )
                 }
@@ -254,7 +263,7 @@ fun KwhDeviationCalculatorScreen(
                 .fillMaxSize()
                 .widthIn(max = 760.dp)
                 .align(Alignment.TopCenter)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -314,17 +323,6 @@ fun KwhDeviationCalculatorScreen(
                     }
                 }
             }
-
-            // Result Card right near the top / accessible anytime
-            DeviationResultCard(
-                state = calculationState,
-                accuracyClass = selectedAccuracyClass,
-                method = selectedMethod,
-                onCopySummary = { summary ->
-                    clipboardManager.setText(AnnotatedString(summary))
-                    onShowMessage("Hasil deviasi error kWh disalin ke clipboard.")
-                }
-            )
 
             // Method Switcher
             SingleChoiceSegmentedButtonRow(
@@ -983,6 +981,54 @@ fun KwhDeviationCalculatorScreen(
                     }
                 }
             }
+
+            Button(
+                onClick = {
+                    focusManager.clearFocus()
+                    when (calculationState) {
+                        is DeviationCalculationState.Incomplete -> {
+                            onShowMessage(
+                                if (selectedMethod == CalculationMethod.KWH_COMPARISON) {
+                                    "Isi nilai kWh meter target dan kWh alat uji pembanding terlebih dahulu."
+                                } else {
+                                    "Lengkapi arus beban (I) dan waktu ukur (t) terlebih dahulu."
+                                }
+                            )
+                        }
+                        is DeviationCalculationState.Invalid -> {
+                            val msg = (calculationState as DeviationCalculationState.Invalid).message
+                            onShowMessage(msg)
+                        }
+                        is DeviationCalculationState.Success -> Unit
+                    }
+                    coroutineScope.launch {
+                        scrollState.animateScrollTo(scrollState.maxValue)
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("kwh_calculate_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Calculate,
+                    contentDescription = "Hitung Deviasi Error kWh",
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Hitung Deviasi Error kWh")
+            }
+
+            // Result Card directly below the inputs & Calculate button
+            DeviationResultCard(
+                state = calculationState,
+                accuracyClass = selectedAccuracyClass,
+                method = selectedMethod,
+                onCopySummary = { summary ->
+                    clipboardManager.setText(AnnotatedString(summary))
+                    onShowMessage("Hasil deviasi error kWh disalin ke clipboard.")
+                }
+            )
 
             Spacer(modifier = Modifier.height(12.dp))
         }
